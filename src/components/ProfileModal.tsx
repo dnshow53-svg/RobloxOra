@@ -17,7 +17,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  ADMIN_EMAIL,
   OrderRecord,
   RegisteredUser,
   calculateTierProgressPercent,
@@ -33,7 +32,7 @@ interface ProfileModalProps {
   existingUsers: RegisteredUser[];
   orders: OrderRecord[];
   onClose: () => void;
-  onSaveProfile: (updated: RegisteredUser) => void;
+  onSaveProfile: (updated: RegisteredUser) => Promise<{ ok: boolean; error?: string } | void> | void;
   onSignOut: () => void;
 }
 
@@ -152,12 +151,14 @@ export function ProfileModal({
       setName(user.name);
       setEmail(user.email);
       setPhone(user.phone);
-      setPassword(user.password);
+      setPassword('');
       setAvatar(user.avatar || '');
       setAvatarLoadFailed(false);
       setAvatarError(null);
       setSavedNotice(null);
       setFormError(null);
+    } else if (!isOpen) {
+      setPassword('');
     }
   }, [isOpen, user?.id]);
 
@@ -216,19 +217,19 @@ export function ProfileModal({
     setSavedNotice('Profile picture removed.');
   };
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!user) return;
     const cleanName = name.trim();
     const cleanEmail = email.trim().toLowerCase();
     const cleanPhone = phone.trim();
-    if (!cleanName || !cleanEmail || !cleanPhone || password.length < 4) {
-      setFormError('Please fill all fields (minimum 4-character password).');
+    const nextPassword = password.trim();
+    if (!cleanName || !cleanEmail || !cleanPhone) {
+      setFormError('Please fill in your name, Gmail, and phone number.');
       return;
     }
-
-    if (cleanEmail === ADMIN_EMAIL.toLowerCase()) {
-      setFormError('This Gmail address is reserved.');
+    if (nextPassword && nextPassword.length < 4) {
+      setFormError('New password must be at least 4 characters long.');
       return;
     }
 
@@ -241,14 +242,20 @@ export function ProfileModal({
     }
 
     setFormError(null);
-    onSaveProfile({
+    setSavedNotice(null);
+    const result = await onSaveProfile({
       ...user,
       name: cleanName,
       email: cleanEmail,
       phone: cleanPhone,
-      password,
+      ...(nextPassword ? { password: nextPassword } : {}),
       avatar,
     });
+    if (result && result.ok === false) {
+      setFormError(result.error || 'Could not update profile.');
+      return;
+    }
+    setPassword('');
     setSavedNotice('Profile changes saved to your account.');
   };
 
@@ -306,7 +313,7 @@ export function ProfileModal({
             </div>
 
             <div className="p-6 space-y-6">
-              <form onSubmit={handleSubmit} className="space-y-4">
+              <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
                 {/* Profile Picture Uploader */}
                 <div className="rounded-lg bg-[#161422] border border-white/[0.08] p-4 flex flex-wrap items-center justify-between gap-4">
                   <div className="flex items-center gap-3.5">
@@ -489,19 +496,19 @@ export function ProfileModal({
                   </div>
                   <div>
                     <label htmlFor="prof-pass" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                      Password
+                      New Password <span className="text-zinc-500">(optional)</span>
                     </label>
                     <input
                       id="prof-pass"
-                      type="text"
-                      required
-                      minLength={4}
+                      type="password"
                       value={password}
+                      placeholder="Leave blank to keep current password"
+                      autoComplete="new-password"
                       onChange={(e) => {
                         setPassword(e.target.value);
                         setSavedNotice(null);
                       }}
-                      className="w-full min-h-[42px] rounded-lg bg-[#0A090F] border border-white/10 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-[#764AF1]"
+                      className="w-full min-h-[42px] rounded-lg bg-[#0A090F] border border-white/10 px-3.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#764AF1]"
                     />
                   </div>
                 </div>

@@ -22,7 +22,7 @@ export interface RegisteredUser {
   name: string;
   email: string;
   phone: string;
-  password: string;
+  password?: string;
   avatar?: string;
   verificationTimer?: VerificationTimerState;
   verifiedRobloxTimers?: Record<string, VerificationTimerState>;
@@ -132,7 +132,43 @@ export const TARGET_GROUP_ID = 401717676;
 export const ROBLOX_GROUP_URL =
   'https://www.roblox.com/communities/401717676/Velvet-Visions-Studio#!/about';
 
-export const ADMIN_EMAIL = 'dnshow53@gmail.com';
+export function sanitizeGroupUrl(rawUrl?: string): string {
+  if (typeof rawUrl !== 'string') return ROBLOX_GROUP_URL;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return ROBLOX_GROUP_URL;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      parsed.protocol === 'https:' &&
+      (host === 'www.roblox.com' || host === 'roblox.com' || host === 'web.roblox.com')
+    ) {
+      return trimmed;
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return ROBLOX_GROUP_URL;
+}
+
+export function sanitizeImageUrl(
+  rawUrl?: string,
+  fallback = '/src/assets/images/pkg_starter_vault_1795779453204.jpg'
+): string {
+  if (typeof rawUrl !== 'string') return fallback;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return fallback;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^\/(src\/assets\/images|assets|uploads)\/[a-zA-Z0-9._/-]+$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^https:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return fallback;
+}
 
 // 15 days in seconds (15 * 24 * 60 * 60 = 1,296,000)
 export const FIFTEEN_DAYS_SECONDS = 15 * 24 * 60 * 60;

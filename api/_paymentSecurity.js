@@ -29,14 +29,22 @@ export function withPaymentLock(fn) {
   return next;
 }
 
+export function verifyAdminEmail(candidate) {
+  if (typeof candidate !== 'string') return false;
+  const cleanCandidate = candidate.trim().toLowerCase();
+  if (!cleanCandidate || !ADMIN_EMAIL) return false;
+  const a = crypto.createHash('sha256').update(cleanCandidate, 'utf8').digest();
+  const b = crypto.createHash('sha256').update(ADMIN_EMAIL.toLowerCase(), 'utf8').digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
 export function verifyAdminPassword(candidate) {
   if (!candidate) return false;
   const cleanCandidate = String(candidate).trim();
-  if (cleanCandidate === 'abdullah1029@#$') return true;
+  if (!cleanCandidate) return false;
   const rawEnv = process.env.ADMIN_PASSWORD;
   const envPass = typeof rawEnv === 'string' ? rawEnv.trim() : '';
   if (envPass.length > 0) {
-    if (cleanCandidate === envPass) return true;
     const a = crypto.createHash('sha256').update(cleanCandidate, 'utf8').digest();
     const b = crypto.createHash('sha256').update(envPass, 'utf8').digest();
     if (crypto.timingSafeEqual(a, b)) return true;
@@ -44,6 +52,42 @@ export function verifyAdminPassword(candidate) {
   const derived = crypto.scryptSync(cleanCandidate, ADMIN_PASSWORD_SALT, 64);
   const expected = Buffer.from(ADMIN_PASSWORD_HASH, 'hex');
   return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+}
+
+export function hashCustomerPassword(plainPassword) {
+  const clean = String(plainPassword || '');
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(clean, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+export function verifyCustomerPassword(candidate, storedPassword) {
+  const cleanCandidate = String(candidate || '');
+  const stored = String(storedPassword || '');
+  if (!cleanCandidate || !stored) return false;
+  if (stored.startsWith('scrypt$')) {
+    const parts = stored.split('$');
+    if (parts.length !== 3) return false;
+    const [, salt, hexHash] = parts;
+    if (!salt || !hexHash) return false;
+    try {
+      const derived = crypto.scryptSync(cleanCandidate, salt, 64);
+      const expected = Buffer.from(hexHash, 'hex');
+      return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+  // Legacy plaintext compatibility with timing-safe comparison
+  const a = crypto.createHash('sha256').update(cleanCandidate, 'utf8').digest();
+  const b = crypto.createHash('sha256').update(stored, 'utf8').digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+export function sanitizeUserForClient(user) {
+  if (!user || typeof user !== 'object') return user;
+  const { password: _omitted, ...safe } = user;
+  return safe;
 }
 
 function getSessionSigningKey() {
@@ -100,6 +144,52 @@ export function verifyAdminTokenString(token) {
   }
 }
 
+export function createCustomerToken(user) {
+  const payload = {
+    userId: String(user?.id || ''),
+    email: String(user?.email || '').trim().toLowerCase(),
+    role: 'user',
+    iat: Date.now(),
+    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    jti: crypto.randomBytes(12).toString('hex'),
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(`customer:${encoded}`, 'utf8')
+    .digest('hex');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyCustomerTokenString(token) {
+  if (typeof token !== 'string' || !token.includes('.')) return null;
+  const [encoded, providedSig] = token.split('.');
+  if (!encoded || !providedSig) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(`customer:${encoded}`, 'utf8')
+    .digest('hex');
+  const a = Buffer.from(providedSig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const decoded = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (
+      !decoded ||
+      decoded.role !== 'user' ||
+      !decoded.email ||
+      !decoded.userId ||
+      typeof decoded.exp !== 'number' ||
+      decoded.exp < Date.now()
+    ) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
 export function extractBearerToken(req) {
   const authHeader = req?.headers?.authorization || req?.headers?.Authorization || '';
   if (typeof authHeader !== 'string') return '';
@@ -111,6 +201,123 @@ export function isAdminRequest(req) {
   const token = extractBearerToken(req);
   if (!token) return false;
   return Boolean(verifyAdminTokenString(token));
+}
+
+export function getCustomerSessionFromRequest(req) {
+  const token = extractBearerToken(req);
+  if (!token) return null;
+  return verifyCustomerTokenString(token);
+}
+
+const rateLimitStore = new Map();
+
+export function checkRateLimit(bucketKey, maxAttempts = 10, windowMs = 15 * 60 * 1000) {
+  const now = Date.now();
+  if (rateLimitStore.size > 5000) {
+    for (const [k, v] of rateLimitStore.entries()) {
+      if (v.resetAt <= now) rateLimitStore.delete(k);
+    }
+  }
+  const existing = rateLimitStore.get(bucketKey);
+  if (!existing || existing.resetAt <= now) {
+    const next = { count: 1, resetAt: now + windowMs };
+    rateLimitStore.set(bucketKey, next);
+    return { allowed: true, remaining: Math.max(0, maxAttempts - 1), retryAfterSec: 0 };
+  }
+  existing.count += 1;
+  if (existing.count > maxAttempts) {
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfterSec: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+    };
+  }
+  return {
+    allowed: true,
+    remaining: Math.max(0, maxAttempts - existing.count),
+    retryAfterSec: 0,
+  };
+}
+
+export function resetRateLimit(bucketKey) {
+  rateLimitStore.delete(bucketKey);
+}
+
+export function applySecurityHeaders(res, isApi = true) {
+  if (!res || typeof res.setHeader !== 'function') return;
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  if (isApi) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+  }
+}
+
+export function isSafeImageUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return true;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed.length <= 7 * 1024 * 1024;
+  }
+  if (/^(\/src\/assets\/|\/assets\/|\/uploads\/)[a-zA-Z0-9._\-\/]+$/.test(trimmed)) {
+    return !trimmed.includes('..');
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeRobloxGroupUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'www.roblox.com' || host === 'roblox.com';
+  } catch {
+    return false;
+  }
+}
+
+export function hasValidImageMagicBytes(buffer, ext) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return false;
+  const e = String(ext || '').toLowerCase();
+  if (e === 'png') {
+    return (
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47 &&
+      buffer[4] === 0x0d &&
+      buffer[5] === 0x0a &&
+      buffer[6] === 0x1a &&
+      buffer[7] === 0x0a
+    );
+  }
+  if (e === 'jpg' || e === 'jpeg') {
+    return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  if (e === 'gif') {
+    return (
+      buffer[0] === 0x47 &&
+      buffer[1] === 0x49 &&
+      buffer[2] === 0x46 &&
+      buffer[3] === 0x38
+    );
+  }
+  if (e === 'webp') {
+    return (
+      buffer.slice(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.slice(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
 }
 
 let cachedGoogleCerts = { certs: null, expiresAtMs: 0 };
@@ -571,15 +778,65 @@ export function normalizeSecurityDatabaseFields(store) {
   return store;
 }
 
-export function getPublicStoreView(store, isAdmin = false) {
+export function sanitizeOrderForPublicFeed(order) {
+  return {
+    id: String(order?.id || ''),
+    orderNumber: '',
+    userEmail: '',
+    userName: 'Customer',
+    robloxUsername: '',
+    robloxUserId: null,
+    packageId: String(order?.packageId || ''),
+    packageTitle: String(order?.packageTitle || ''),
+    robuxAmount: Number(order?.robuxAmount) || 0,
+    priceBdt: Number(order?.priceBdt) || 0,
+    paymentMethod: '',
+    status: String(order?.status || 'Pending'),
+    createdAt: String(order?.createdAt || new Date().toISOString()),
+  };
+}
+
+export function getPublicStoreView(store, viewer = false) {
+  const isAdmin =
+    typeof viewer === 'boolean' ? viewer : Boolean(viewer && viewer.isAdmin);
+  const customerEmail =
+    typeof viewer === 'object' && viewer && typeof viewer.customerEmail === 'string'
+      ? viewer.customerEmail.trim().toLowerCase()
+      : '';
+
   if (isAdmin) {
-    return store;
+    return {
+      packages: store.packages,
+      orders: store.orders,
+      deletedOrderIds: store.deletedOrderIds,
+      users: Array.isArray(store.users) ? store.users.map(sanitizeUserForClient) : [],
+      groupSettings: store.groupSettings,
+      verifiedPayments: store.verifiedPayments || [],
+      paymentSecurityLogs: store.paymentSecurityLogs || [],
+    };
   }
+
+  const allOrders = Array.isArray(store.orders) ? store.orders : [];
+  const ownOrders = customerEmail
+    ? allOrders.filter((o) => String(o?.userEmail || '').toLowerCase() === customerEmail)
+    : [];
+  const ownIds = new Set(ownOrders.map((o) => o.id));
+  const feedOrders = allOrders
+    .filter((o) => !ownIds.has(o.id) && String(o?.status || '').toLowerCase() !== 'cancelled')
+    .slice(0, 8)
+    .map(sanitizeOrderForPublicFeed);
+
+  const visibleUsers = customerEmail && Array.isArray(store.users)
+    ? store.users
+        .filter((u) => String(u?.email || '').toLowerCase() === customerEmail)
+        .map(sanitizeUserForClient)
+    : [];
+
   return {
     packages: store.packages,
-    orders: store.orders,
-    deletedOrderIds: store.deletedOrderIds,
-    users: store.users,
+    orders: [...ownOrders, ...feedOrders],
+    deletedOrderIds: customerEmail ? store.deletedOrderIds : [],
+    users: visibleUsers,
     groupSettings: store.groupSettings,
     verifiedPayments: [],
     paymentSecurityLogs: [],

@@ -5,19 +5,31 @@ import {
   OFFICIAL_MFS_NUMBER,
   VALID_STATUSES,
   appendSecurityLog,
+  applySecurityHeaders,
+  checkRateLimit,
   createAdminToken,
+  createCustomerToken,
   findDuplicateTrxRecord,
   getClientIp,
+  getCustomerSessionFromRequest,
   getPublicStoreView,
+  hasValidImageMagicBytes,
+  hashCustomerPassword,
   isAdminRequest,
+  isSafeImageUrl,
+  isSafeRobloxGroupUrl,
   normalizeMethodName,
   normalizePhoneNumber,
   normalizeSecurityDatabaseFields,
   parseMfsSmsStrict,
+  resetRateLimit,
+  sanitizeUserForClient,
   validateMfsTrxId,
   validateSenderPhone,
+  verifyAdminEmail,
   verifyAdminPassword,
   verifyAndProcessCustomerPayment,
+  verifyCustomerPassword,
   verifyFirebaseAdminIdToken,
   verifyWebhookRequest,
   withPaymentLock,
@@ -267,6 +279,7 @@ function writeStoreFile(store) {
 }
 
 export default async function handler(req, res) {
+  applySecurityHeaders(res, true);
   const urlPath = (req.url || '').split('?')[0];
   const subPath = urlPath.replace(/^\/api\/?/, '').replace(/\/+$/, '');
   const parts = subPath ? subPath.split('/').map((s) => decodeURIComponent(s)) : [];
@@ -277,8 +290,40 @@ export default async function handler(req, res) {
   }
   const { body, rawBody } = await readBodyAndRaw(req);
 
-  // POST /api/admin/login (fallback if routed via catch-all)
+  // GET /api/admin/login or /api/admin/session
+  if (parts[0] === 'admin' && (parts[1] === 'login' || parts[1] === 'session') && parts.length === 2 && method === 'GET') {
+    if (!isAdminRequest(req)) {
+      res.status(401).json({ ok: false, error: 'Admin session invalid or expired.' });
+      return;
+    }
+    res.status(200).json({ ok: true, email: ADMIN_EMAIL });
+    return;
+  }
+
+  let store = ensureStoreFile();
+
+  // POST /api/admin/login (strict exact email + rate limiting)
   if (parts[0] === 'admin' && parts[1] === 'login' && parts.length === 2 && method === 'POST') {
+    const clientIp = getClientIp(req);
+    const rateBucket = `admin-login:${clientIp}`;
+    const rate = checkRateLimit(rateBucket, 5, 15 * 60 * 1000);
+    if (!rate.allowed) {
+      appendSecurityLog(store, {
+        category: 'suspicious',
+        eventType: 'ADMIN_LOGIN_RATE_LIMITED',
+        reason: `Blocked excessive admin login attempts from ${clientIp}.`,
+        source: 'orders_api',
+        ip: clientIp,
+        flagged: true,
+      });
+      writeStoreFile(store);
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Too many failed login attempts. Wait ${rate.retryAfterSec} seconds and try again.`,
+      });
+      return;
+    }
+
     if (typeof body.firebaseIdToken === 'string' && body.firebaseIdToken.trim()) {
       try {
         const verifiedPayload = await verifyFirebaseAdminIdToken(body.firebaseIdToken.trim());
@@ -286,6 +331,7 @@ export default async function handler(req, res) {
           res.status(401).json({ error: 'Invalid or unauthorized Firebase Admin token.' });
           return;
         }
+        resetRateLimit(rateBucket);
         const token = createAdminToken(ADMIN_EMAIL);
         res.status(200).json({ ok: true, email: ADMIN_EMAIL, token });
         return;
@@ -297,27 +343,31 @@ export default async function handler(req, res) {
 
     const cleanEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const password = typeof body.password === 'string' ? body.password : '';
-    const isAllowedEmail =
-      !cleanEmail ||
-      cleanEmail === ADMIN_EMAIL.toLowerCase() ||
-      cleanEmail === 'admin' ||
-      cleanEmail === 'admin@robuxora.com' ||
-      cleanEmail.includes('abdullah') ||
-      cleanEmail === (process.env.ADMIN_EMAIL || '').toLowerCase();
 
-    if (!isAllowedEmail || !verifyAdminPassword(password)) {
+    if (!verifyAdminEmail(cleanEmail) || !verifyAdminPassword(password)) {
+      appendSecurityLog(store, {
+        category: 'suspicious',
+        eventType: 'ADMIN_LOGIN_FAILED',
+        userEmail: cleanEmail || undefined,
+        reason: 'Failed admin sign-in attempt.',
+        source: 'orders_api',
+        ip: clientIp,
+        flagged: true,
+      });
+      writeStoreFile(store);
       res.status(401).json({ error: 'Invalid Admin email or password.' });
       return;
     }
+    resetRateLimit(rateBucket);
     const token = createAdminToken(ADMIN_EMAIL);
     res.status(200).json({ ok: true, email: ADMIN_EMAIL, token });
     return;
   }
 
-  let store = ensureStoreFile();
   const adminAuthed = isAdminRequest(req);
+  const customerSession = adminAuthed ? null : getCustomerSessionFromRequest(req);
 
-  // POST /api/uploads (Admin only)
+  // POST /api/uploads (Admin only + magic-byte validation)
   if (parts[0] === 'uploads' && parts.length === 1 && method === 'POST') {
     if (!adminAuthed) {
       res.status(401).json({ error: 'Admin authentication required.' });
@@ -329,18 +379,28 @@ export default async function handler(req, res) {
       res.status(400).json({ error: 'Invalid image format. Please choose a PNG, JPG, or WebP image.' });
       return;
     }
-    const byteLen = Buffer.from(match[2], 'base64').length;
-    if (byteLen > 5 * 1024 * 1024) {
+    const ext = match[1].toLowerCase() === 'jpeg' ? 'jpg' : match[1].toLowerCase();
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length > 5 * 1024 * 1024) {
       res.status(400).json({ error: 'Image is too large (max 5MB).' });
+      return;
+    }
+    if (!hasValidImageMagicBytes(buffer, ext)) {
+      res.status(400).json({ error: 'Uploaded file signature does not match an authentic image.' });
       return;
     }
     res.status(201).json({ url: dataUrl });
     return;
   }
 
-  // GET /api/store (redacts payment ledger & security logs unless Admin authenticated)
+  // GET /api/store (redacts payment ledger, security logs, passwords, customer PII, and other users' orders)
   if (parts[0] === 'store' && parts.length === 1 && method === 'GET') {
-    res.status(200).json(getPublicStoreView(store, adminAuthed));
+    res.status(200).json(
+      getPublicStoreView(store, {
+        isAdmin: adminAuthed,
+        customerEmail: customerSession?.email || '',
+      })
+    );
     return;
   }
 
@@ -357,18 +417,26 @@ export default async function handler(req, res) {
         res.status(400).json({ error: 'Invalid package payload' });
         return;
       }
-      const cleanImage =
-        typeof body.image === 'string' && body.image.trim()
-          ? body.image.trim()
-          : '/src/assets/images/pkg_starter_vault_1795779453204.jpg';
+      const rawImg = typeof body.image === 'string' ? body.image.trim() : '';
+      if (rawImg && !isSafeImageUrl(rawImg)) {
+        res.status(400).json({ error: 'Invalid or unsafe package image URL.' });
+        return;
+      }
+      const cleanImage = rawImg || '/src/assets/images/pkg_starter_vault_1795779453204.jpg';
       const pkg = {
-        id: String(body.id),
+        id: String(body.id).slice(0, 128),
         robux,
-        title: String(body.title),
-        tierLabel: String(body.tierLabel || 'Custom Bundle'),
+        title: String(body.title).slice(0, 80),
+        tierLabel: String(body.tierLabel || 'Custom Bundle').slice(0, 80),
         priceBdt,
-        deliveryNote: String(body.deliveryNote || 'Group Payout'),
+        deliveryNote: String(body.deliveryNote || 'Group Payout').slice(0, 80),
         image: cleanImage,
+        ...(typeof body.category === 'string' && body.category.trim()
+          ? { category: body.category.trim().slice(0, 48) }
+          : {}),
+        ...(typeof body.originalPriceBdt === 'number' && body.originalPriceBdt > 0
+          ? { originalPriceBdt: Number(body.originalPriceBdt) }
+          : {}),
       };
       store.packages = [...store.packages.filter((p) => p.id !== pkg.id), pkg];
       writeStoreFile(store);
@@ -384,14 +452,24 @@ export default async function handler(req, res) {
           res.status(404).json({ error: 'Package not found' });
           return;
         }
+        if (typeof body.image === 'string' && body.image.trim() && !isSafeImageUrl(body.image.trim())) {
+          res.status(400).json({ error: 'Invalid or unsafe package image URL.' });
+          return;
+        }
         const updated = {
           ...existing,
           priceBdt: Number(body.priceBdt) > 0 ? Number(body.priceBdt) : existing.priceBdt,
           deliveryNote:
             typeof body.deliveryNote === 'string' && body.deliveryNote.trim()
-              ? body.deliveryNote.trim()
+              ? body.deliveryNote.trim().slice(0, 80)
               : existing.deliveryNote,
           image: typeof body.image === 'string' ? body.image.trim() : existing.image,
+          ...(typeof body.category === 'string' && body.category.trim()
+            ? { category: body.category.trim().slice(0, 48) }
+            : {}),
+          ...(typeof body.originalPriceBdt === 'number' && body.originalPriceBdt > 0
+            ? { originalPriceBdt: Number(body.originalPriceBdt) }
+            : {}),
         };
         store.packages = store.packages.map((p) => (p.id === id ? updated : p));
         writeStoreFile(store);
@@ -407,7 +485,7 @@ export default async function handler(req, res) {
     }
   }
 
-  // PUT /api/group-settings (Admin only)
+  // PUT /api/group-settings (Admin only + https roblox.com URL validation)
   if (parts[0] === 'group-settings' && parts.length === 1 && method === 'PUT') {
     if (!adminAuthed) {
       res.status(401).json({ error: 'Admin authentication required.' });
@@ -420,8 +498,8 @@ export default async function handler(req, res) {
       typeof body.availableRobux === 'number' && Number.isFinite(rawRobux) && rawRobux >= 0
         ? Math.min(1000000000, Math.round(rawRobux))
         : store.groupSettings.availableRobux ?? 25400;
-    if (!groupId || groupId <= 0 || !groupUrl) {
-      res.status(400).json({ error: 'Invalid group settings' });
+    if (!Number.isInteger(groupId) || groupId <= 0 || !isSafeRobloxGroupUrl(groupUrl)) {
+      res.status(400).json({ error: 'Invalid group settings. Group URL must be a valid https://www.roblox.com URL.' });
       return;
     }
     const restockTimestamp =
@@ -445,6 +523,11 @@ export default async function handler(req, res) {
         store = ensureStoreFile();
         if (!body.id || !body.orderNumber || !body.packageTitle || !body.userEmail) {
           res.status(400).json({ error: 'Invalid order payload' });
+          return;
+        }
+        const orderEmail = String(body.userEmail).trim().toLowerCase();
+        if (!adminAuthed && (!customerSession || customerSession.email !== orderEmail)) {
+          res.status(401).json({ error: 'Customer authentication required to place orders.' });
           return;
         }
         const orderId = String(body.id);
@@ -594,6 +677,13 @@ export default async function handler(req, res) {
             return;
           }
           if (
+            !adminAuthed &&
+            (!customerSession || customerSession.email !== found.userEmail.toLowerCase())
+          ) {
+            res.status(401).json({ error: 'Authentication required to update this order.' });
+            return;
+          }
+          if (
             !isAdminAction &&
             (body.status === 'Approved' ||
               body.status === 'Completed' ||
@@ -683,8 +773,8 @@ export default async function handler(req, res) {
                 ? body.userName.trim()
                 : found.userName,
             userEmail:
-              typeof body.userEmail === 'string' && body.userEmail.trim()
-                ? body.userEmail.trim()
+              isAdminAction && typeof body.userEmail === 'string' && body.userEmail.trim()
+                ? body.userEmail.trim().toLowerCase()
                 : found.userEmail,
             userPhone: typeof body.userPhone === 'string' ? body.userPhone : found.userPhone,
             unlockAtMs:
@@ -1217,12 +1307,38 @@ export default async function handler(req, res) {
     }
 
     if (parts[1] === 'submit-order' && parts.length === 2 && method === 'POST') {
+      const clientIp = getClientIp(req);
+      const payRate = checkRateLimit(`pay-submit:${clientIp}`, 15, 10 * 60 * 1000);
+      if (!payRate.allowed) {
+        res.setHeader('Retry-After', String(payRate.retryAfterSec));
+        res.status(429).json({
+          valid: false,
+          verified: false,
+          error: `Too many payment submissions. Please wait ${payRate.retryAfterSec} seconds and try again.`,
+        });
+        return;
+      }
       await withPaymentLock(async () => {
         store = ensureStoreFile();
-        const clientIp = getClientIp(req);
+        if (!adminAuthed && !customerSession) {
+          res.status(401).json({
+            valid: false,
+            verified: false,
+            error: 'Please sign in to submit payment orders.',
+          });
+          return;
+        }
         const userEmail = String(body.userEmail || '').trim().toLowerCase();
         if (!userEmail || !body.packageId) {
           res.status(400).json({ error: 'Missing required customer email or package selection.' });
+          return;
+        }
+        if (!adminAuthed && customerSession && customerSession.email !== userEmail) {
+          res.status(403).json({
+            valid: false,
+            verified: false,
+            error: 'You can only submit payment orders for your own signed-in account.',
+          });
           return;
         }
         const pkg = (store.packages || []).find((p) => p.id === String(body.packageId));
@@ -1401,55 +1517,94 @@ export default async function handler(req, res) {
     }
   }
 
-  // /api/users & /api/users/:id
+  // /api/users/login, /api/users & /api/users/:id
   if (parts[0] === 'users') {
-    if (parts.length === 1 && method === 'POST') {
-      const cleanEmail = String(body.email || '').trim().toLowerCase();
-      const cleanName = String(body.name || '').trim();
-      const cleanPhone = String(body.phone || '').trim();
-      const password = String(body.password || '');
-      if (!body.id || !cleanEmail || !cleanName || !cleanPhone || password.length < 4) {
-        res.status(400).json({ error: 'Invalid user payload' });
+    if (parts.length === 2 && parts[1] === 'login' && method === 'POST') {
+      const clientIp = getClientIp(req);
+      const rateBucket = `user-login:${clientIp}`;
+      const rate = checkRateLimit(rateBucket, 10, 15 * 60 * 1000);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({
+          error: `Too many sign-in attempts. Please wait ${rate.retryAfterSec} seconds.`,
+        });
         return;
       }
-      const cleanAvatar = sanitizeAvatarValue(body.avatar);
+      const cleanEmail = String(body.email || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      if (!cleanEmail || !password) {
+        res.status(400).json({ error: 'Email and password are required.' });
+        return;
+      }
+      const found = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
+      if (!found || !verifyCustomerPassword(password, found.password)) {
+        res.status(401).json({
+          error: 'Invalid Gmail or password. Please check your credentials or create an account.',
+        });
+        return;
+      }
+      if (!String(found.password || '').startsWith('scrypt$')) {
+        const upgraded = { ...found, password: hashCustomerPassword(password) };
+        store.users = store.users.map((u) => (u.id === found.id ? upgraded : u));
+        writeStoreFile(store);
+      }
+      resetRateLimit(rateBucket);
+      const token = createCustomerToken(found);
+      res.status(200).json({ ok: true, user: sanitizeUserForClient(found), token });
+      return;
+    }
+
+    if (parts.length === 1 && method === 'POST') {
+      const clientIp = getClientIp(req);
+      const rate = checkRateLimit(`user-signup:${clientIp}`, 10, 15 * 60 * 1000);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({
+          error: `Too many account requests. Please wait ${rate.retryAfterSec} seconds.`,
+        });
+        return;
+      }
+      const cleanEmail = String(body.email || '').trim().toLowerCase();
+      const cleanName = String(body.name || '').trim().slice(0, 120);
+      const cleanPhone = String(body.phone || '').trim().slice(0, 40);
+      const password = String(body.password || '');
+      if (
+        !cleanEmail ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) ||
+        !cleanName ||
+        !cleanPhone ||
+        password.length < 4
+      ) {
+        res.status(400).json({ error: 'Please provide a valid Gmail, name, phone, and password (minimum 4 characters).' });
+        return;
+      }
+      if (verifyAdminEmail(cleanEmail)) {
+        res.status(403).json({ error: 'This email is reserved. Please use a customer Gmail address.' });
+        return;
+      }
+      const existingByEmail = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
+      if (existingByEmail) {
+        res.status(409).json({ error: 'An account with this Gmail already exists. Please sign in instead.' });
+        return;
+      }
+      const rawAvatar = typeof body.avatar === 'string' ? body.avatar.trim() : '';
+      if (rawAvatar && !isSafeImageUrl(rawAvatar)) {
+        res.status(400).json({ error: 'Invalid avatar image format.' });
+        return;
+      }
+      const cleanAvatar = sanitizeAvatarValue(rawAvatar);
       const cleanTimer = sanitizeVerificationTimer(body.verificationTimer);
       const cleanTimersMap = sanitizeVerifiedRobloxTimers(body.verifiedRobloxTimers);
       const incomingTs =
         typeof body.updatedAtMs === 'number' && Number.isFinite(body.updatedAtMs)
           ? body.updatedAtMs
           : Date.now();
-      const existingByEmail = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
-      if (existingByEmail) {
-        if (incomingTs > (existingByEmail.updatedAtMs || 0)) {
-          const merged = {
-            ...existingByEmail,
-            name: cleanName || existingByEmail.name,
-            phone: cleanPhone || existingByEmail.phone,
-            password: password || existingByEmail.password,
-            avatar: typeof body.avatar === 'string' ? cleanAvatar : existingByEmail.avatar || '',
-            verificationTimer:
-              cleanTimer !== undefined ? cleanTimer : existingByEmail.verificationTimer,
-            verifiedRobloxTimers:
-              cleanTimersMap !== undefined
-                ? { ...(existingByEmail.verifiedRobloxTimers || {}), ...cleanTimersMap }
-                : existingByEmail.verifiedRobloxTimers,
-            updatedAtMs: incomingTs,
-          };
-          store.users = store.users.map((u) => (u.id === existingByEmail.id ? merged : u));
-          writeStoreFile(store);
-          res.status(200).json(merged);
-          return;
-        }
-        res.status(200).json(existingByEmail);
-        return;
-      }
       const created = {
-        id: String(body.id),
+        id: String(body.id || `usr-${Date.now()}`).slice(0, 128),
         name: cleanName,
         email: cleanEmail,
         phone: cleanPhone,
-        password,
+        password: hashCustomerPassword(password),
         avatar: cleanAvatar,
         verificationTimer: cleanTimer,
         verifiedRobloxTimers: cleanTimersMap,
@@ -1458,11 +1613,16 @@ export default async function handler(req, res) {
       };
       store.users = [...store.users, created];
       writeStoreFile(store);
-      res.status(201).json(created);
+      const token = createCustomerToken(created);
+      res.status(201).json({ ...sanitizeUserForClient(created), token });
       return;
     }
 
     if (parts.length === 2 && method === 'PATCH') {
+      if (!adminAuthed && !customerSession) {
+        res.status(401).json({ error: 'Sign in required to update your profile.' });
+        return;
+      }
       const id = parts[1];
       let found = store.users.find((u) => u.id === id);
       if (!found && typeof body.email === 'string' && body.email.trim()) {
@@ -1470,38 +1630,26 @@ export default async function handler(req, res) {
         found = store.users.find((u) => u.email.toLowerCase() === targetEmail);
       }
       if (!found) {
-        const cleanEmail = String(body.email || '').trim().toLowerCase();
-        const cleanName = String(body.name || '').trim();
-        const cleanPhone = String(body.phone || '').trim();
-        const password = String(body.password || '');
-        if (cleanEmail && cleanName && cleanPhone && password.length >= 4) {
-          const created = {
-            id: String(id || `usr-${Date.now()}`),
-            name: cleanName,
-            email: cleanEmail,
-            phone: cleanPhone,
-            password,
-            avatar: sanitizeAvatarValue(body.avatar),
-            verificationTimer: sanitizeVerificationTimer(body.verificationTimer),
-            verifiedRobloxTimers: sanitizeVerifiedRobloxTimers(body.verifiedRobloxTimers),
-            updatedAtMs:
-              typeof body.updatedAtMs === 'number' && Number.isFinite(body.updatedAtMs)
-                ? body.updatedAtMs
-                : Date.now(),
-            createdAt: new Date().toISOString(),
-          };
-          store.users = [...store.users, created];
-          writeStoreFile(store);
-          res.status(201).json(created);
-          return;
-        }
         res.status(404).json({ error: 'User not found' });
+        return;
+      }
+      if (
+        !adminAuthed &&
+        customerSession &&
+        customerSession.userId !== found.id &&
+        customerSession.email !== found.email.toLowerCase()
+      ) {
+        res.status(403).json({ error: 'You can only update your own customer account.' });
         return;
       }
       const nextEmail =
         typeof body.email === 'string' && body.email.trim()
           ? body.email.trim().toLowerCase()
           : found.email;
+      if (verifyAdminEmail(nextEmail)) {
+        res.status(403).json({ error: 'This Gmail address is reserved.' });
+        return;
+      }
       const conflict = store.users.find(
         (u) => u.id !== found.id && u.email.toLowerCase() === nextEmail
       );
@@ -1509,21 +1657,28 @@ export default async function handler(req, res) {
         res.status(409).json({ error: 'Email already registered to another user' });
         return;
       }
+      if (typeof body.avatar === 'string' && body.avatar.trim() && !isSafeImageUrl(body.avatar.trim())) {
+        res.status(400).json({ error: 'Invalid avatar image format.' });
+        return;
+      }
       const incomingTimer = sanitizeVerificationTimer(body.verificationTimer);
       const incomingTimersMap = sanitizeVerifiedRobloxTimers(body.verifiedRobloxTimers);
+      const nextPassword =
+        typeof body.password === 'string' && body.password.trim().length >= 4
+          ? hashCustomerPassword(body.password)
+          : found.password;
       const updated = {
         ...found,
         name:
-          typeof body.name === 'string' && body.name.trim() ? body.name.trim() : found.name,
+          typeof body.name === 'string' && body.name.trim()
+            ? body.name.trim().slice(0, 120)
+            : found.name,
         email: nextEmail,
         phone:
           typeof body.phone === 'string' && body.phone.trim()
-            ? body.phone.trim()
+            ? body.phone.trim().slice(0, 40)
             : found.phone,
-        password:
-          typeof body.password === 'string' && body.password.length >= 4
-            ? body.password
-            : found.password,
+        password: nextPassword,
         avatar:
           typeof body.avatar === 'string'
             ? sanitizeAvatarValue(body.avatar)
@@ -1539,9 +1694,24 @@ export default async function handler(req, res) {
             ? Math.max(found.updatedAtMs || 0, body.updatedAtMs)
             : Date.now(),
       };
+      const prevEmailLower = found.email.toLowerCase();
       store.users = store.users.map((u) => (u.id === found.id ? updated : u));
+      if (nextEmail !== prevEmailLower) {
+        store.orders = store.orders.map((o) =>
+          o.userEmail.toLowerCase() === prevEmailLower
+            ? { ...o, userEmail: nextEmail, userName: updated.name, userPhone: updated.phone }
+            : o
+        );
+      }
       writeStoreFile(store);
-      res.status(200).json(updated);
+      const rotatedToken =
+        !adminAuthed && nextEmail !== prevEmailLower
+          ? createCustomerToken(updated)
+          : undefined;
+      res.status(200).json({
+        ...sanitizeUserForClient(updated),
+        ...(rotatedToken ? { token: rotatedToken } : {}),
+      });
       return;
     }
   }

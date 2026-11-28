@@ -1,3 +1,5 @@
+import { applySecurityHeaders, checkRateLimit, getClientIp } from '../_paymentSecurity.js';
+
 async function readJsonBody(req) {
   if (Buffer.isBuffer(req.body)) {
     const raw = req.body.toString('utf8').trim();
@@ -33,8 +35,20 @@ async function readJsonBody(req) {
 }
 
 export default async function handler(req, res) {
+  applySecurityHeaders(res, true);
   if (req.method !== 'POST') {
     res.status(405).json({ status: 'network_error', message: 'Method not allowed' });
+    return;
+  }
+
+  const clientIp = getClientIp(req);
+  const rate = checkRateLimit(`roblox-verify:${clientIp}`, 20, 5 * 60 * 1000);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSec));
+    res.status(429).json({
+      status: 'network_error',
+      message: `Too many verification checks. Please wait ${rate.retryAfterSec} seconds.`,
+    });
     return;
   }
 
@@ -42,13 +56,25 @@ export default async function handler(req, res) {
   const cleanUsername = String(body.username || '').trim();
   const targetGroupId = Number(body.groupId);
 
-  if (!cleanUsername || !targetGroupId) {
-    res.status(400).json({ status: 'network_error', message: 'Missing username or groupId' });
+  if (
+    !/^[a-zA-Z0-9_]{3,20}$/.test(cleanUsername) ||
+    !Number.isInteger(targetGroupId) ||
+    targetGroupId <= 0
+  ) {
+    res.status(400).json({
+      status: 'user_not_found',
+      message: 'Please enter a valid Roblox username (3-20 letters, numbers, or underscores).',
+    });
     return;
   }
 
   try {
-    let userId = typeof body.knownUserId === 'number' ? body.knownUserId : null;
+    let userId =
+      typeof body.knownUserId === 'number' &&
+      Number.isInteger(body.knownUserId) &&
+      body.knownUserId > 0
+        ? body.knownUserId
+        : null;
     let canonicalUsername = cleanUsername;
 
     if (!userId) {

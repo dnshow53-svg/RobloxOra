@@ -1,6 +1,12 @@
 import {
   ADMIN_EMAIL,
+  applySecurityHeaders,
+  checkRateLimit,
   createAdminToken,
+  getClientIp,
+  isAdminRequest,
+  resetRateLimit,
+  verifyAdminEmail,
   verifyAdminPassword,
   verifyFirebaseAdminIdToken,
 } from '../_paymentSecurity.js';
@@ -42,13 +48,33 @@ async function readJsonBody(req) {
 }
 
 export default async function handler(req, res) {
+  applySecurityHeaders(res, true);
   const method = String(req.method || 'GET').toUpperCase();
   if (method === 'OPTIONS') {
     res.status(204).end();
     return;
   }
+  if (method === 'GET') {
+    if (!isAdminRequest(req)) {
+      res.status(401).json({ ok: false, error: 'Admin session invalid or expired.' });
+      return;
+    }
+    res.status(200).json({ ok: true, email: ADMIN_EMAIL });
+    return;
+  }
   if (method !== 'POST') {
     res.status(405).json({ error: 'Method not allowed' });
+    return;
+  }
+
+  const clientIp = getClientIp(req);
+  const rateBucket = `admin-login:${clientIp}`;
+  const rate = checkRateLimit(rateBucket, 5, 15 * 60 * 1000);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSec));
+    res.status(429).json({
+      error: `Too many failed login attempts. Please wait ${rate.retryAfterSec} seconds before trying again.`,
+    });
     return;
   }
 
@@ -62,6 +88,7 @@ export default async function handler(req, res) {
         res.status(401).json({ error: 'Invalid or unauthorized Firebase Admin token.' });
         return;
       }
+      resetRateLimit(rateBucket);
       const token = createAdminToken(ADMIN_EMAIL);
       res.status(200).json({ ok: true, email: ADMIN_EMAIL, token });
       return;
@@ -74,19 +101,12 @@ export default async function handler(req, res) {
   const cleanEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
   const password = typeof body.password === 'string' ? body.password : '';
 
-  const isAllowedEmail =
-    !cleanEmail ||
-    cleanEmail === ADMIN_EMAIL.toLowerCase() ||
-    cleanEmail === 'admin' ||
-    cleanEmail === 'admin@robuxora.com' ||
-    cleanEmail.includes('abdullah') ||
-    cleanEmail === (process.env.ADMIN_EMAIL || '').toLowerCase();
-
-  if (!isAllowedEmail || !verifyAdminPassword(password)) {
+  if (!verifyAdminEmail(cleanEmail) || !verifyAdminPassword(password)) {
     res.status(401).json({ error: 'Invalid Admin email or password.' });
     return;
   }
 
+  resetRateLimit(rateBucket);
   const token = createAdminToken(ADMIN_EMAIL);
   res.status(200).json({ ok: true, email: ADMIN_EMAIL, token });
 }

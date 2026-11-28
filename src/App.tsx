@@ -36,10 +36,13 @@ import {
   calculateUserTotalSpend,
   getUserLoyaltyTier,
   normalizeOrderStatus,
+  sanitizeImageUrl,
 } from './data/packages';
 import {
   EMPTY_TIMER_STATE,
   clearPackageIdDeleted,
+  loadAdminToken,
+  loadCustomerToken,
   loadDeletedPackageIds,
   loadDeletedOrderIds,
   loadGroupSettings,
@@ -55,6 +58,8 @@ import {
   markOrderIdPushed,
   markPackageIdDeleted,
   markPackageIdPushed,
+  saveAdminToken,
+  saveCustomerToken,
   saveGroupSettings,
   saveOrders,
   savePackages,
@@ -102,10 +107,7 @@ import { RestockCountdownCard } from './components/RestockCountdownCard';
 export const DEFAULT_PRODUCT_IMAGE = '/src/assets/images/pkg_starter_vault_1795779453204.jpg';
 
 function sanitizeImage(url?: string): string {
-  if (typeof url !== 'string') return DEFAULT_PRODUCT_IMAGE;
-  const trimmed = url.trim();
-  if (!trimmed) return DEFAULT_PRODUCT_IMAGE;
-  return trimmed;
+  return sanitizeImageUrl(url, DEFAULT_PRODUCT_IMAGE);
 }
 
 const VAULT_ARTWORKS = [DEFAULT_PRODUCT_IMAGE];
@@ -212,7 +214,9 @@ export default function App() {
   const [selectedPaymentId, setSelectedPaymentId] = useState<string | null>(null);
   const [verifiedPayments, setVerifiedPayments] = useState<VerifiedPaymentRecord[]>([]);
   const [paymentSecurityLogs, setPaymentSecurityLogs] = useState<PaymentSecurityLog[]>([]);
-  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminToken, setAdminToken] = useState<string | null>(() => loadAdminToken());
+  const [customerToken, setCustomerToken] = useState<string | null>(() => loadCustomerToken());
+  const [verifiedCloudAdminEmail, setVerifiedCloudAdminEmail] = useState<string | null>(null);
   const [orderReceipt, setOrderReceipt] = useState<{
     orderId: string;
     method: string;
@@ -371,7 +375,7 @@ export default function App() {
 
   const isAdmin = session?.role === 'admin';
   const isSignedIn = Boolean(session);
-  const isCloudConnected = isFirebaseAdminConnected(firebaseUser);
+  const isCloudConnected = isFirebaseAdminConnected(firebaseUser, verifiedCloudAdminEmail);
 
   const selectedPackage = useMemo(() => {
     return (
@@ -435,6 +439,8 @@ export default function App() {
   const isSwitchingUsernameRef = useRef(false);
   const adminTokenRef = useRef<string | null>(null);
   adminTokenRef.current = adminToken;
+  const customerTokenRef = useRef<string | null>(null);
+  customerTokenRef.current = customerToken;
   const paymentSecurityLogsRef = useRef(paymentSecurityLogs);
   paymentSecurityLogsRef.current = paymentSecurityLogs;
 
@@ -445,6 +451,18 @@ export default function App() {
     }
     if (adminTokenRef.current) {
       headers.Authorization = `Bearer ${adminTokenRef.current}`;
+    }
+    return headers;
+  }, []);
+
+  const getCustomerAuthHeaders = useCallback((includeJson = true): Record<string, string> => {
+    const headers: Record<string, string> = {};
+    if (includeJson) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const bearer = adminTokenRef.current || customerTokenRef.current;
+    if (bearer) {
+      headers.Authorization = `Bearer ${bearer}`;
     }
     return headers;
   }, []);
@@ -506,12 +524,11 @@ export default function App() {
 
       void fetch(`/api/users/${encodeURIComponent(updatedUser.id)}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getCustomerAuthHeaders(),
         body: JSON.stringify({
           name: updatedUser.name,
           email: updatedUser.email,
           phone: updatedUser.phone,
-          password: updatedUser.password,
           avatar: updatedUser.avatar ?? '',
           verificationTimer: nextTimer,
           verifiedRobloxTimers: nextMap,
@@ -739,7 +756,7 @@ export default function App() {
       try {
         const res = await fetch('/api/orders', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getCustomerAuthHeaders(),
           body: JSON.stringify(waitingOrder),
         });
         if (res.ok) {
@@ -787,13 +804,13 @@ export default function App() {
     try {
       const patchRes = await fetch(`/api/orders/${encodeURIComponent(matching.id)}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getCustomerAuthHeaders(),
         body: JSON.stringify({ status: 'Cancelled' }),
       });
       if (patchRes.status === 404) {
         const postRes = await fetch('/api/orders', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getCustomerAuthHeaders(),
           body: JSON.stringify(updatedOrder),
         });
         if (postRes.ok) markOrderIdPushed(updatedOrder.id);
@@ -1038,8 +1055,9 @@ export default function App() {
     const startEpoch = syncEpochRef.current;
     try {
       const fetchHeaders: Record<string, string> = {};
-      if (adminTokenRef.current) {
-        fetchHeaders.Authorization = `Bearer ${adminTokenRef.current}`;
+      const activeBearer = adminTokenRef.current || customerTokenRef.current;
+      if (activeBearer) {
+        fetchHeaders.Authorization = `Bearer ${activeBearer}`;
       }
       const res = await fetch('/api/store', { cache: 'no-store', headers: fetchHeaders });
       if (!res.ok) return;
@@ -1068,113 +1086,101 @@ export default function App() {
       const serverUsers = Array.isArray(serverData.users)
         ? serverData.users
         : [];
-      const localUsers = loadUsers();
-
-      // Sync customer accounts both ways without losing newer local profile/avatar edits
-      const missingUsersOnServer = localUsers.filter(
-        (lu) =>
-          !serverUsers.some(
-            (su) =>
-              su.id === lu.id ||
-              su.email.toLowerCase() === lu.email.toLowerCase()
-          )
-      );
-      for (const mu of missingUsersOnServer) {
-        await fetch('/api/users', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(mu),
-        }).catch(() => {});
-      }
+      const activeSessionEmail = sessionRef.current?.email?.toLowerCase() || '';
+      const isAuthedAdmin = sessionRef.current?.role === 'admin' && Boolean(adminTokenRef.current);
+      const isAuthedCustomer = sessionRef.current?.role === 'user' && Boolean(customerTokenRef.current);
 
       const userByEmail = new Map<string, RegisteredUser>();
       for (const su of serverUsers) {
         userByEmail.set(su.email.toLowerCase(), su);
       }
 
-      const usersToPushToServer: RegisteredUser[] = [];
-      for (const lu of localUsers) {
-        const key = lu.email.toLowerCase();
-        const su = userByEmail.get(key);
-        if (!su) {
-          userByEmail.set(key, lu);
-          continue;
+      if (isAuthedAdmin || isAuthedCustomer) {
+        const localUsers = loadUsers().filter((lu) =>
+          isAuthedAdmin ? true : lu.email.toLowerCase() === activeSessionEmail
+        );
+        const usersToPushToServer: RegisteredUser[] = [];
+        for (const lu of localUsers) {
+          const key = lu.email.toLowerCase();
+          const su = userByEmail.get(key);
+          if (!su) {
+            userByEmail.set(key, lu);
+            continue;
+          }
+          const localTs = lu.updatedAtMs || 0;
+          const serverTs = su.updatedAtMs || 0;
+          const isInFlight =
+            inFlightUserIdsRef.current.has(lu.id) ||
+            inFlightUserIdsRef.current.has(su.id);
+          if (
+            isInFlight ||
+            localTs > serverTs ||
+            (localTs === serverTs &&
+              Boolean(lu.avatar) &&
+              !lu.avatar?.startsWith('/uploads/') &&
+              !su.avatar)
+          ) {
+            const mergedTimersMap =
+              su.verifiedRobloxTimers || lu.verifiedRobloxTimers
+                ? {
+                    ...(su.verifiedRobloxTimers || {}),
+                    ...(lu.verifiedRobloxTimers || {}),
+                  }
+                : undefined;
+            const mergedLocal: RegisteredUser = {
+              ...su,
+              ...lu,
+              id: su.id,
+              verifiedRobloxTimers: mergedTimersMap,
+              updatedAtMs: Math.max(localTs, serverTs),
+            };
+            userByEmail.set(key, mergedLocal);
+            if (!isInFlight) {
+              usersToPushToServer.push(mergedLocal);
+            }
+          }
         }
-        const localTs = lu.updatedAtMs || 0;
-        const serverTs = su.updatedAtMs || 0;
-        const isInFlight =
-          inFlightUserIdsRef.current.has(lu.id) ||
-          inFlightUserIdsRef.current.has(su.id);
-        if (
-          isInFlight ||
-          localTs > serverTs ||
-          (localTs === serverTs &&
-            Boolean(lu.avatar) &&
-            !lu.avatar?.startsWith('/uploads/') &&
-            !su.avatar)
-        ) {
-          const mergedTimersMap =
-            su.verifiedRobloxTimers || lu.verifiedRobloxTimers
-              ? {
-                  ...(su.verifiedRobloxTimers || {}),
-                  ...(lu.verifiedRobloxTimers || {}),
-                }
-              : undefined;
-          const mergedLocal: RegisteredUser = {
-            ...su,
-            ...lu,
-            id: su.id,
-            verifiedRobloxTimers: mergedTimersMap,
-            updatedAtMs: Math.max(localTs, serverTs),
-          };
-          userByEmail.set(key, mergedLocal);
-          if (!isInFlight) {
-            usersToPushToServer.push(mergedLocal);
+
+        for (const uPush of usersToPushToServer) {
+          await fetch(`/api/users/${encodeURIComponent(uPush.id)}`, {
+            method: 'PATCH',
+            headers: getCustomerAuthHeaders(),
+            body: JSON.stringify({
+              name: uPush.name,
+              email: uPush.email,
+              phone: uPush.phone,
+              avatar: uPush.avatar ?? '',
+              verificationTimer: uPush.verificationTimer,
+              verifiedRobloxTimers: uPush.verifiedRobloxTimers,
+              updatedAtMs: uPush.updatedAtMs ?? Date.now(),
+            }),
+          }).catch(() => {});
+        }
+
+        const latestLocalUsers = loadUsers().filter((llu) =>
+          isAuthedAdmin ? true : llu.email.toLowerCase() === activeSessionEmail
+        );
+        for (const llu of latestLocalUsers) {
+          const key = llu.email.toLowerCase();
+          const existingMerged = userByEmail.get(key);
+          if (
+            !existingMerged ||
+            inFlightUserIdsRef.current.has(llu.id) ||
+            inFlightUserIdsRef.current.has(existingMerged.id) ||
+            (llu.updatedAtMs || 0) > (existingMerged.updatedAtMs || 0)
+          ) {
+            userByEmail.set(key, {
+              ...(existingMerged || llu),
+              ...llu,
+              id: existingMerged?.id || llu.id,
+            });
           }
         }
       }
 
-      for (const uPush of usersToPushToServer) {
-        await fetch(`/api/users/${encodeURIComponent(uPush.id)}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: uPush.name,
-            email: uPush.email,
-            phone: uPush.phone,
-            password: uPush.password,
-            avatar: uPush.avatar ?? '',
-            verificationTimer: uPush.verificationTimer,
-            verifiedRobloxTimers: uPush.verifiedRobloxTimers,
-            updatedAtMs: uPush.updatedAtMs ?? Date.now(),
-          }),
-        }).catch(() => {});
-      }
-
-      // Preserve any profile/avatar edits made while async fetches above were in flight
-      const latestLocalUsers = loadUsers();
-      for (const llu of latestLocalUsers) {
-        const key = llu.email.toLowerCase();
-        const existingMerged = userByEmail.get(key);
-        if (
-          !existingMerged ||
-          inFlightUserIdsRef.current.has(llu.id) ||
-          inFlightUserIdsRef.current.has(existingMerged.id) ||
-          (llu.updatedAtMs || 0) > (existingMerged.updatedAtMs || 0)
-        ) {
-          userByEmail.set(key, {
-            ...(existingMerged || llu),
-            ...llu,
-            id: existingMerged?.id || llu.id,
-          });
-        }
-      }
-
       const syncedUsers = Array.from(userByEmail.values());
-      if (syncedUsers.length > 0) {
-        setUsers(syncedUsers);
-        saveUsers(syncedUsers);
-      }
+      setUsers(syncedUsers);
+      saveUsers(syncedUsers);
 
       const deletedOrderIds = loadDeletedOrderIds();
       const rawServerOrders = Array.isArray(serverData.orders)
@@ -1217,12 +1223,15 @@ export default function App() {
       );
       const pushedIds = loadPushedOrderIds();
 
-      // Recover any verified local user timers (even if customer signed out earlier) into Waiting orders
+      // Recover any verified local user timers (only when authenticated) into Waiting orders
       const discoveredWaitingOrders: OrderRecord[] = [];
       const defaultPkg = packagesRef.current[0] || serverData.packages?.[0];
-      if (defaultPkg) {
+      if (defaultPkg && (isAuthedAdmin || isAuthedCustomer)) {
         for (const item of scanLocalVerifiedTimers()) {
           const emailLower = item.email.toLowerCase();
+          if (!isAuthedAdmin && emailLower !== activeSessionEmail) {
+            continue;
+          }
           const alreadyExists =
             serverOrders.some(
               (so) =>
@@ -1250,7 +1259,12 @@ export default function App() {
             id,
             orderNumber: `BM-${Math.floor(1000 + Math.random() * 9000)}`,
             userEmail: matchedUser ? matchedUser.email : emailLower,
-            userName: matchedUser ? matchedUser.name : emailLower === 'dnshow53@gmail.com' ? 'Store Admin' : emailLower,
+            userName: matchedUser
+              ? matchedUser.name
+              : sessionRef.current?.role === 'admin' &&
+                emailLower === sessionRef.current.email.toLowerCase()
+              ? 'Store Admin'
+              : emailLower,
             userPhone: matchedUser ? matchedUser.phone : '',
             robloxUsername: item.state.robloxUsername.trim() || 'Verified Member',
             robloxUserId: item.state.robloxUserId,
@@ -1267,22 +1281,26 @@ export default function App() {
         }
       }
 
-      // Push any local orders missing from Express (always preserve Waiting timers if not deleted)
-      const unsentLocalOrders = [
-        ...discoveredWaitingOrders,
-        ...localOrders.filter(
-          (lo) =>
-            !serverOrders.some((so) => so.id === lo.id) &&
-            (!pushedIds.has(lo.id) || lo.status === 'Waiting') &&
-            !deletedOrderIds.has(lo.id) &&
-            !inFlightDeletedOrderIdsRef.current.has(lo.id)
-        ),
-      ];
+      // Push any local orders missing from Express (only when authenticated)
+      const unsentLocalOrders =
+        isAuthedAdmin || isAuthedCustomer
+          ? [
+              ...discoveredWaitingOrders,
+              ...localOrders.filter(
+                (lo) =>
+                  (isAuthedAdmin || lo.userEmail.toLowerCase() === activeSessionEmail) &&
+                  !serverOrders.some((so) => so.id === lo.id) &&
+                  (!pushedIds.has(lo.id) || lo.status === 'Waiting') &&
+                  !deletedOrderIds.has(lo.id) &&
+                  !inFlightDeletedOrderIdsRef.current.has(lo.id)
+              ),
+            ]
+          : [];
       for (const uo of unsentLocalOrders) {
         try {
           const postRes = await fetch('/api/orders', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getCustomerAuthHeaders(),
             body: JSON.stringify(uo),
           });
           if (postRes.ok) {
@@ -1542,7 +1560,7 @@ export default function App() {
     } finally {
       isSyncingRef.current = false;
     }
-  }, [getAdminAuthHeaders, persistUserVerificationTimer]);
+  }, [getAdminAuthHeaders, getCustomerAuthHeaders, persistUserVerificationTimer]);
 
   useEffect(() => {
     void syncFromServer();
@@ -1731,8 +1749,52 @@ export default function App() {
     };
   }, [isAdmin, isCloudConnected, syncAllToFirestore]);
 
+  // Validate stored admin or customer sessions against server-signed tokens on mount
   useEffect(() => {
-    if (!isAdmin || !isCloudConnected || !firebaseUser || adminToken) return;
+    const activeSession = loadSession();
+    if (!activeSession) return;
+
+    if (activeSession.role === 'admin') {
+      const storedAdminToken = loadAdminToken();
+      if (!storedAdminToken) {
+        adminTokenRef.current = null;
+        setAdminToken(null);
+        setSession(null);
+        saveSession(null);
+        return;
+      }
+      let cancelled = false;
+      void fetch('/api/admin/session', {
+        headers: { Authorization: `Bearer ${storedAdminToken}` },
+      })
+        .then((res) => {
+          if (!res.ok && !cancelled) {
+            adminTokenRef.current = null;
+            setAdminToken(null);
+            saveAdminToken(null);
+            setSession(null);
+            saveSession(null);
+          }
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (activeSession.role === 'user' && !loadCustomerToken()) {
+      customerTokenRef.current = null;
+      setCustomerToken(null);
+      setSession(null);
+      saveSession(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isAdmin || !firebaseUser || !firebaseUser.emailVerified) {
+      setVerifiedCloudAdminEmail(null);
+      return;
+    }
     let cancelled = false;
     void (async () => {
       try {
@@ -1742,21 +1804,34 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ firebaseIdToken }),
         });
-        if (!res.ok || cancelled) return;
-        const data = (await res.json().catch(() => ({}))) as { token?: string };
-        if (data.token && !cancelled) {
+        if (!res.ok) {
+          if (!cancelled) setVerifiedCloudAdminEmail(null);
+          return;
+        }
+        const data = (await res.json().catch(() => ({}))) as {
+          token?: string;
+          email?: string;
+        };
+        if (cancelled) return;
+        const verifiedEmail =
+          (typeof data.email === 'string' && data.email.trim()) ||
+          firebaseUser.email ||
+          null;
+        setVerifiedCloudAdminEmail(verifiedEmail);
+        if (data.token && !adminTokenRef.current) {
           adminTokenRef.current = data.token;
           setAdminToken(data.token);
+          saveAdminToken(data.token);
           void syncFromServer();
         }
       } catch {
-        // Admin can still sign in manually when prompted
+        if (!cancelled) setVerifiedCloudAdminEmail(null);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [isAdmin, isCloudConnected, firebaseUser, adminToken, syncFromServer]);
+  }, [isAdmin, firebaseUser, syncFromServer]);
 
   const handleConnectCloud = async (forceSelect = false) => {
     try {
@@ -1780,6 +1855,7 @@ export default function App() {
     if (res.status === 401) {
       adminTokenRef.current = null;
       setAdminToken(null);
+      saveAdminToken(null);
       handleOpenAuth(
         'admin',
         'Admin server authorization expired or is missing. Enter your Admin password to continue.'
@@ -1789,34 +1865,72 @@ export default function App() {
     return false;
   };
 
-  const handleUserSignIn = (user: RegisteredUser) => {
-    const nextSession: SessionState = { role: 'user', email: user.email };
+  const handleUserSignIn = (user: RegisteredUser, token: string) => {
+    const cleanUser: RegisteredUser = { ...user, password: '' };
+    adminTokenRef.current = null;
+    setAdminToken(null);
+    saveAdminToken(null);
+    customerTokenRef.current = token;
+    setCustomerToken(token);
+    saveCustomerToken(token);
+
+    setUsers((prev) => {
+      const exists = prev.some(
+        (u) =>
+          u.id === cleanUser.id ||
+          u.email.toLowerCase() === cleanUser.email.toLowerCase()
+      );
+      const next = exists
+        ? prev.map((u) =>
+            u.id === cleanUser.id ||
+            u.email.toLowerCase() === cleanUser.email.toLowerCase()
+              ? cleanUser
+              : u
+          )
+        : [...prev, cleanUser];
+      saveUsers(next);
+      return next;
+    });
+
+    const nextSession: SessionState = { role: 'user', email: cleanUser.email };
     setSession(nextSession);
     saveSession(nextSession);
     setAuthNotice(null);
+    void syncFromServer();
     if (pendingCheckoutAfterAuth) {
       setPendingCheckoutAfterAuth(false);
       setIsCheckoutModalOpen(true);
     }
   };
 
-  const handleUserSignUp = (newUser: RegisteredUser) => {
+  const handleUserSignUp = (newUser: RegisteredUser, token: string) => {
     const stampedNewUser: RegisteredUser = {
       ...newUser,
+      password: '',
       updatedAtMs: Date.now(),
     };
-    const updatedUsers = [...users, stampedNewUser];
+    adminTokenRef.current = null;
+    setAdminToken(null);
+    saveAdminToken(null);
+    customerTokenRef.current = token;
+    setCustomerToken(token);
+    saveCustomerToken(token);
+
+    const updatedUsers = [
+      ...users.filter(
+        (u) =>
+          u.id !== stampedNewUser.id &&
+          u.email.toLowerCase() !== stampedNewUser.email.toLowerCase()
+      ),
+      stampedNewUser,
+    ];
     setUsers(updatedUsers);
     saveUsers(updatedUsers);
     const nextSession: SessionState = { role: 'user', email: stampedNewUser.email };
     setSession(nextSession);
     saveSession(nextSession);
     setAuthNotice(null);
-    void fetch('/api/users', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(stampedNewUser),
-    }).catch(() => {});
+    void syncFromServer();
     if (pendingCheckoutAfterAuth) {
       setPendingCheckoutAfterAuth(false);
       setIsCheckoutModalOpen(true);
@@ -1824,8 +1938,12 @@ export default function App() {
   };
 
   const handleAdminSignIn = (email: string, token: string) => {
+    customerTokenRef.current = null;
+    setCustomerToken(null);
+    saveCustomerToken(null);
     adminTokenRef.current = token;
     setAdminToken(token);
+    saveAdminToken(token);
     const nextSession: SessionState = { role: 'admin', email };
     setSession(nextSession);
     saveSession(nextSession);
@@ -1841,8 +1959,15 @@ export default function App() {
     isSwitchingUsernameRef.current = false;
     adminTokenRef.current = null;
     setAdminToken(null);
+    saveAdminToken(null);
+    customerTokenRef.current = null;
+    setCustomerToken(null);
+    saveCustomerToken(null);
+    setVerifiedCloudAdminEmail(null);
     setVerifiedPayments([]);
     setPaymentSecurityLogs([]);
+    setUsers([]);
+    saveUsers([]);
     setSession(null);
     saveSession(null);
     setTimerState({ ...EMPTY_TIMER_STATE });
@@ -1854,7 +1979,9 @@ export default function App() {
     setOrderReceipt(null);
   };
 
-  const handleSaveProfile = (updated: RegisteredUser) => {
+  const handleSaveProfile = async (
+    updated: RegisteredUser
+  ): Promise<{ ok: boolean; error?: string }> => {
     const previousEmail = currentUser?.email;
     const stamped: RegisteredUser = {
       ...updated,
@@ -1866,98 +1993,130 @@ export default function App() {
     };
 
     inFlightUserIdsRef.current.add(stamped.id);
-    setUsers((prev) => {
-      const next = prev.map((u) =>
-        u.id === stamped.id ||
-        (previousEmail && u.email.toLowerCase() === previousEmail.toLowerCase())
-          ? stamped
-          : u
+    try {
+      const payloadBody: Record<string, unknown> = {
+        name: stamped.name,
+        email: stamped.email,
+        phone: stamped.phone,
+        avatar: stamped.avatar ?? '',
+        verificationTimer: stamped.verificationTimer,
+        verifiedRobloxTimers: stamped.verifiedRobloxTimers,
+        updatedAtMs: stamped.updatedAtMs,
+      };
+      if (typeof updated.password === 'string' && updated.password.trim()) {
+        payloadBody.password = updated.password.trim();
+      }
+
+      const res = await fetch(`/api/users/${encodeURIComponent(stamped.id)}`, {
+        method: 'PATCH',
+        headers: getCustomerAuthHeaders(),
+        body: JSON.stringify(payloadBody),
+      });
+
+      const contentType = res.headers.get('content-type') || '';
+      const data = contentType.includes('application/json')
+        ? ((await res.json().catch(() => ({}))) as RegisteredUser & {
+            token?: string;
+            error?: string;
+          })
+        : null;
+
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: data?.error || 'Could not update profile on server. Please try again.',
+        };
+      }
+
+      const rotatedToken = data?.token;
+      if (rotatedToken) {
+        customerTokenRef.current = rotatedToken;
+        setCustomerToken(rotatedToken);
+        saveCustomerToken(rotatedToken);
+      }
+
+      const savedUser: RegisteredUser = data
+        ? {
+            id: data.id || stamped.id,
+            name: data.name || stamped.name,
+            email: data.email || stamped.email,
+            phone: data.phone || stamped.phone,
+            password: '',
+            avatar: data.avatar ?? stamped.avatar,
+            createdAt: data.createdAt || stamped.createdAt,
+            verificationTimer: data.verificationTimer ?? stamped.verificationTimer,
+            verifiedRobloxTimers:
+              data.verifiedRobloxTimers ?? stamped.verifiedRobloxTimers,
+            updatedAtMs: data.updatedAtMs ?? stamped.updatedAtMs,
+          }
+        : { ...stamped, password: '' };
+
+      setUsers((prev) => {
+        const next = prev.map((u) =>
+          u.id === savedUser.id ||
+          (previousEmail && u.email.toLowerCase() === previousEmail.toLowerCase())
+            ? savedUser
+            : u
+        );
+        saveUsers(next);
+        return next;
+      });
+
+      const nextSession: SessionState = { role: 'user', email: savedUser.email };
+      if (
+        previousEmail &&
+        previousEmail.toLowerCase() !== savedUser.email.toLowerCase() &&
+        timerState.isGroupVerified
+      ) {
+        saveTimerState(nextSession, timerState);
+      }
+      setSession(nextSession);
+      saveSession(nextSession);
+
+      const matchingUserOrders = orders.filter(
+        (o) =>
+          previousEmail &&
+          o.userEmail.toLowerCase() === previousEmail.toLowerCase()
       );
-      saveUsers(next);
-      return next;
-    });
-
-    const nextSession: SessionState = { role: 'user', email: stamped.email };
-    if (
-      previousEmail &&
-      previousEmail.toLowerCase() !== stamped.email.toLowerCase() &&
-      timerState.isGroupVerified
-    ) {
-      saveTimerState(nextSession, timerState);
-    }
-    setSession(nextSession);
-    saveSession(nextSession);
-
-    void (async () => {
-      try {
-        const res = await fetch(`/api/users/${encodeURIComponent(stamped.id)}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: stamped.name,
-            email: stamped.email,
-            phone: stamped.phone,
-            password: stamped.password,
-            avatar: stamped.avatar ?? '',
-            verificationTimer: stamped.verificationTimer,
-            verifiedRobloxTimers: stamped.verifiedRobloxTimers,
-            updatedAtMs: stamped.updatedAtMs,
-          }),
-        });
-        if (res.ok) {
-          const savedFromServer = (await res.json()) as RegisteredUser;
-          setUsers((prev) => {
-            const next = prev.map((u) =>
-              u.id === stamped.id || u.id === savedFromServer.id
-                ? savedFromServer
-                : u
-            );
-            saveUsers(next);
-            return next;
-          });
+      if (matchingUserOrders.length > 0) {
+        const nextOrders = orders.map((o) =>
+          previousEmail &&
+          o.userEmail.toLowerCase() === previousEmail.toLowerCase()
+            ? {
+                ...o,
+                userEmail: savedUser.email,
+                userName: savedUser.name,
+                userPhone: savedUser.phone,
+              }
+            : o
+        );
+        setOrders(nextOrders);
+        saveOrders(nextOrders);
+        for (const ord of matchingUserOrders) {
+          inFlightOrderIdsRef.current.add(ord.id);
+          void fetch(`/api/orders/${encodeURIComponent(ord.id)}`, {
+            method: 'PATCH',
+            headers: getCustomerAuthHeaders(),
+            body: JSON.stringify({
+              userName: savedUser.name,
+              userPhone: savedUser.phone,
+            }),
+          })
+            .catch(() => {})
+            .finally(() => {
+              inFlightOrderIdsRef.current.delete(ord.id);
+            });
         }
-      } catch {
-        // Preserved in localStorage; syncFromServer will push when online
-      } finally {
-        inFlightUserIdsRef.current.delete(stamped.id);
       }
-    })();
 
-    const matchingUserOrders = orders.filter(
-      (o) =>
-        previousEmail &&
-        o.userEmail.toLowerCase() === previousEmail.toLowerCase()
-    );
-    if (matchingUserOrders.length > 0) {
-      const nextOrders = orders.map((o) =>
-        previousEmail &&
-        o.userEmail.toLowerCase() === previousEmail.toLowerCase()
-          ? {
-              ...o,
-              userEmail: updated.email,
-              userName: updated.name,
-              userPhone: updated.phone,
-            }
-          : o
-      );
-      setOrders(nextOrders);
-      saveOrders(nextOrders);
-      for (const ord of matchingUserOrders) {
-        inFlightOrderIdsRef.current.add(ord.id);
-        void fetch(`/api/orders/${encodeURIComponent(ord.id)}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            userEmail: updated.email,
-            userName: updated.name,
-            userPhone: updated.phone,
-          }),
-        })
-          .catch(() => {})
-          .finally(() => {
-            inFlightOrderIdsRef.current.delete(ord.id);
-          });
-      }
+      return { ok: true };
+    } catch {
+      return {
+        ok: false,
+        error: 'Network error while saving profile changes.',
+      };
+    } finally {
+      inFlightUserIdsRef.current.delete(stamped.id);
     }
   };
 
@@ -2187,12 +2346,11 @@ export default function App() {
         saveUsers(nextUsers);
         void fetch(`/api/users/${encodeURIComponent(updatedUser.id)}`, {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAdminAuthHeaders(),
           body: JSON.stringify({
             name: updatedUser.name,
             email: updatedUser.email,
             phone: updatedUser.phone,
-            password: updatedUser.password,
             avatar: updatedUser.avatar ?? '',
             verificationTimer: nextUserTimer,
             verifiedRobloxTimers: nextMap,
@@ -2369,7 +2527,7 @@ export default function App() {
         saveOrders(nextOrders);
         void fetch(`/api/orders/${encodeURIComponent(waitingOrd.id)}`, {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getCustomerAuthHeaders(),
           body: JSON.stringify({
             packageId: pkg.id,
             packageTitle: pkg.title,
@@ -2666,12 +2824,7 @@ export default function App() {
       // Fail-closed server-side payment verification & atomic unique-TrxID reservation
       const submitRes = await fetch('/api/payments/submit-order', {
         method: 'POST',
-        headers: adminTokenRef.current
-          ? {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${adminTokenRef.current}`,
-            }
-          : { 'Content-Type': 'application/json' },
+        headers: getCustomerAuthHeaders(),
         body: JSON.stringify({
           method: methodLabel,
           trxId: cleanTrxId,
@@ -2818,6 +2971,14 @@ export default function App() {
             </button>
             <a
               href="#verification"
+              onClick={() => {
+                if (currentView !== 'store') {
+                  setCurrentView('store');
+                  window.setTimeout(() => {
+                    document.getElementById('verification')?.scrollIntoView({ behavior: 'smooth' });
+                  }, 60);
+                }
+              }}
               className="inline-flex items-center gap-2 hover:text-white transition-colors whitespace-nowrap shrink-0"
             >
               <ShieldCheck className="w-3.5 h-3.5 text-violet-400 shrink-0" aria-hidden="true" />
@@ -2826,6 +2987,14 @@ export default function App() {
             {session?.role === 'user' && (
               <a
                 href="#my-orders"
+                onClick={() => {
+                  if (currentView !== 'store') {
+                    setCurrentView('store');
+                    window.setTimeout(() => {
+                      document.getElementById('my-orders')?.scrollIntoView({ behavior: 'smooth' });
+                    }, 60);
+                  }
+                }}
                 className="inline-flex items-center gap-2 hover:text-white transition-colors whitespace-nowrap shrink-0"
               >
                 <span>My Orders</span>
@@ -2908,6 +3077,70 @@ export default function App() {
         </div>
       </header>
 
+      {/* Mobile Navigation Bar (visible directly below top bar on mobile viewports) */}
+      <nav
+        aria-label="Mobile navigation"
+        className="md:hidden border-b border-white/[0.06] bg-[#0A090F]/85 px-4 py-2.5"
+      >
+        <div className="max-w-6xl mx-auto flex items-center gap-2 overflow-x-auto">
+          <button
+            type="button"
+            onClick={() => setCurrentView('marketplace')}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              currentView === 'marketplace'
+                ? 'bg-[#764AF1] text-white border border-[#8B5CF6]'
+                : 'bg-[#171522] text-zinc-100 border border-white/10 hover:border-[#764AF1]/60'
+            }`}
+          >
+            <ShoppingBag className="w-3.5 h-3.5 text-violet-300 shrink-0" aria-hidden="true" />
+            <span>Marketplace</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setCurrentView('store')}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              currentView === 'store'
+                ? 'bg-[#764AF1] text-white border border-[#8B5CF6]'
+                : 'bg-[#171522] text-zinc-300 border border-white/10 hover:text-white'
+            }`}
+          >
+            <RobuxMark className="w-3.5 h-3.5 shrink-0" />
+            <span>Robux Vault</span>
+          </button>
+          <a
+            href="#verification"
+            onClick={() => {
+              if (currentView !== 'store') {
+                setCurrentView('store');
+                window.setTimeout(() => {
+                  document.getElementById('verification')?.scrollIntoView({ behavior: 'smooth' });
+                }, 60);
+              }
+            }}
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#171522] border border-white/10 px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            <ShieldCheck className="w-3.5 h-3.5 text-violet-400 shrink-0" aria-hidden="true" />
+            <span>Group Verify</span>
+          </a>
+          {session?.role === 'user' && (
+            <a
+              href="#my-orders"
+              onClick={() => {
+                if (currentView !== 'store') {
+                  setCurrentView('store');
+                  window.setTimeout(() => {
+                    document.getElementById('my-orders')?.scrollIntoView({ behavior: 'smooth' });
+                  }, 60);
+                }
+              }}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#171522] border border-white/10 px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              <span>My Orders</span>
+            </a>
+          )}
+        </div>
+      </nav>
+
       <main id="top" className="flex-1">
         {/* LIVE CUSTOMER ORDER CONFIRMATION BANNER */}
         {session?.role === 'user' &&
@@ -2959,6 +3192,7 @@ export default function App() {
               verifiedPayments={verifiedPayments}
               paymentSecurityLogs={paymentSecurityLogs}
               adminToken={adminToken}
+              adminEmail={session?.email || null}
               groupSettings={groupSettings}
               isCloudConnected={isCloudConnected}
               connectedCloudEmail={firebaseUser?.email || null}
@@ -3002,10 +3236,19 @@ export default function App() {
                     className="w-full sm:w-64 rounded-xl bg-[#141019] border border-white/15 pl-10 pr-4 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#764AF1]"
                   />
                 </div>
-                <div className="flex items-center gap-2 rounded-xl bg-[#141019] border border-white/15 px-3 py-2 text-xs font-medium text-zinc-300">
-                  <SlidersHorizontal className="w-3.5 h-3.5 text-violet-400" />
-                  <span>Sort: {marketSort}</span>
-                </div>
+                <label className="flex items-center gap-2 rounded-xl bg-[#141019] border border-white/15 px-3 py-2 text-xs font-medium text-zinc-300">
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-violet-400 shrink-0" aria-hidden="true" />
+                  <select
+                    aria-label="Sort marketplace items"
+                    value={marketSort}
+                    onChange={(e) => setMarketSort(e.target.value)}
+                    className="bg-transparent text-xs font-medium text-zinc-200 focus:outline-none cursor-pointer"
+                  >
+                    <option value="Default" className="bg-[#141019]">Sort: Default</option>
+                    <option value="Price: Low to High" className="bg-[#141019]">Price: Low to High</option>
+                    <option value="Price: High to Low" className="bg-[#141019]">Price: High to Low</option>
+                  </select>
+                </label>
               </div>
             </div>
 
@@ -3052,9 +3295,17 @@ export default function App() {
                       }
                       return true;
                     })
+                    .slice()
+                    .sort((a, b) => {
+                      if (marketSort === 'Price: Low to High') return a.priceBdt - b.priceBdt;
+                      if (marketSort === 'Price: High to Low') return b.priceBdt - a.priceBdt;
+                      return 0;
+                    })
                     .map((pkg) => {
                       const cleanImg = sanitizeImage(pkg.image);
                       const hasDiscount = typeof pkg.originalPriceBdt === 'number' && pkg.originalPriceBdt > pkg.priceBdt;
+                      const liveAvailable = groupSettings?.availableRobux ?? 25400;
+                      const isPkgOutOfStock = liveAvailable <= 0 || liveAvailable < pkg.robux;
                       return (
                         <div
                           key={pkg.id}
@@ -3083,7 +3334,16 @@ export default function App() {
 
                           <div className="space-y-1.5">
                             <div className="font-display font-semibold text-sm text-zinc-100">{pkg.title}</div>
-                            <div className="text-[11px] text-zinc-400">{pkg.deliveryNote}</div>
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="text-zinc-400 truncate">{pkg.deliveryNote}</span>
+                              <span
+                                className={`font-medium whitespace-nowrap ${
+                                  isPkgOutOfStock ? 'text-red-400' : 'text-emerald-400'
+                                }`}
+                              >
+                                {isPkgOutOfStock ? 'Out of Stock' : 'Available'}
+                              </span>
+                            </div>
                           </div>
 
                           <div className="flex items-center justify-between pt-2 border-t border-white/[0.07]">
@@ -3100,10 +3360,8 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => {
-                                setSelectedPackageId(pkg.id);
                                 setCurrentView('store');
-                                const el = document.getElementById('packages');
-                                if (el) el.scrollIntoView({ behavior: 'smooth' });
+                                handleBuyNow(pkg);
                               }}
                               className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-[#764AF1] hover:bg-[#855DF7] px-4 py-1.5 text-xs font-semibold text-white transition-colors"
                             >
@@ -3405,89 +3663,117 @@ export default function App() {
         {/* 4. LIVE FEED SECTION */}
         <section id="live-feed" className="py-16" aria-labelledby="live-feed-heading">
           <div className="max-w-6xl mx-auto px-6 space-y-10">
-            <div className="text-center max-w-md mx-auto space-y-2.5">
-              <h2
-                id="live-feed-heading"
-                className="font-display text-3xl font-bold tracking-tight text-white"
-              >
-                Live Feed
-              </h2>
-              <p className="text-sm text-zinc-400 leading-relaxed">
-                Here you can view real-time statistics and data on the latest transactions on our platform
-              </p>
-            </div>
-
             {(() => {
+              const liveAvailable = groupSettings?.availableRobux ?? 25400;
+              const isGlobalOutOfStock = liveAvailable <= 0;
               const recentOrders = orders
                 .filter((o) => normalizeOrderStatus(o.status) !== 'Cancelled')
                 .slice(0, 4);
-              if (recentOrders.length > 0) {
-                return (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                    {recentOrders.map((order, idx) => (
-                      <div
-                        key={order.id}
-                        className="rounded-2xl bg-[#110F1B] border border-white/[0.06] p-4 flex items-center gap-3.5 hover:border-[#764AF1]/40 transition-colors"
-                      >
-                        <div className="w-12 h-12 rounded-xl bg-[#161422] border border-white/[0.06] overflow-hidden shrink-0">
-                          <ResilientImage
-                            src={VAULT_ARTWORKS[idx % VAULT_ARTWORKS.length]}
-                            alt={order.packageTitle}
-                            title={order.packageTitle}
-                            className="w-full h-full object-cover"
-                          />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-sm font-semibold text-zinc-100 truncate">
-                            {order.packageTitle}
-                          </div>
-                          <div className="flex items-center justify-between gap-2 mt-1 text-xs">
-                            <span className="font-mono font-semibold text-zinc-300 tabular-nums">
-                              ৳{order.priceBdt}.00
-                            </span>
-                            <span className="text-[11px] text-zinc-500 whitespace-nowrap">
-                              {formatRelativeAgo(order.createdAt)}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                );
-              }
+
               return (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                  {packages.slice(0, 4).map((pkg, idx) => (
-                    <button
-                      key={pkg.id}
-                      type="button"
-                      onClick={() => handleBuyNow(pkg)}
-                      className="text-left rounded-2xl bg-[#110F1B] border border-white/[0.06] p-4 flex items-center gap-3.5 hover:border-[#764AF1]/50 transition-colors"
+                <>
+                  <div className="text-center max-w-md mx-auto space-y-2.5">
+                    <h2
+                      id="live-feed-heading"
+                      className="font-display text-3xl font-bold tracking-tight text-white"
                     >
-                      <div className="w-12 h-12 rounded-xl bg-[#161422] border border-white/[0.06] overflow-hidden shrink-0">
-                        <ResilientImage
-                          src={pkg.image?.trim() || DEFAULT_PRODUCT_IMAGE}
-                          alt={pkg.title}
-                          title={pkg.title}
-                          className="w-full h-full object-cover"
-                        />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="text-sm font-semibold text-zinc-100 truncate">
-                          {pkg.title}
+                      Live Feed
+                    </h2>
+                    <p className="text-sm text-zinc-400 leading-relaxed">
+                      Here you can view real-time statistics and data on the latest transactions on our platform
+                    </p>
+                    <div className="flex items-center justify-center gap-2 text-xs pt-1">
+                      <span
+                        className={`font-mono font-semibold tabular-nums ${
+                          isGlobalOutOfStock ? 'text-red-400' : 'text-emerald-400'
+                        }`}
+                      >
+                        {liveAvailable.toLocaleString()} Robux Available
+                      </span>
+                      <span className="text-zinc-600" aria-hidden="true">·</span>
+                      <span className={isGlobalOutOfStock ? 'text-red-300' : 'text-zinc-400'}>
+                        {isGlobalOutOfStock ? 'Out of Stock — Restock Pending' : 'Live Stock Ready'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {recentOrders.length > 0 ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                      {recentOrders.map((order, idx) => (
+                        <div
+                          key={order.id}
+                          className="rounded-2xl bg-[#110F1B] border border-white/[0.06] p-4 flex items-center gap-3.5 hover:border-[#764AF1]/40 transition-colors"
+                        >
+                          <div className="w-12 h-12 rounded-xl bg-[#161422] border border-white/[0.06] overflow-hidden shrink-0">
+                            <ResilientImage
+                              src={VAULT_ARTWORKS[idx % VAULT_ARTWORKS.length]}
+                              alt={order.packageTitle}
+                              title={order.packageTitle}
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-semibold text-zinc-100 truncate">
+                              {order.packageTitle}
+                            </div>
+                            <div className="flex items-center justify-between gap-2 mt-1 text-xs">
+                              <span className="font-mono font-semibold text-zinc-300 tabular-nums">
+                                ৳{order.priceBdt}.00
+                              </span>
+                              <span className="text-[11px] text-zinc-500 whitespace-nowrap">
+                                {formatRelativeAgo(order.createdAt)}
+                              </span>
+                            </div>
+                          </div>
                         </div>
-                        <div className="flex items-center justify-between gap-2 mt-1 text-xs">
-                          <span className="font-mono font-semibold text-zinc-300 tabular-nums">
-                            ৳{pkg.priceBdt}.00
-                          </span>
-                          <span className="text-[11px] text-emerald-400 whitespace-nowrap">
-                            Available
-                          </span>
-                        </div>
-                      </div>
-                    </button>
-                  ))}
-                </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                      {packages.slice(0, 4).map((pkg) => {
+                        const isPkgOutOfStock = liveAvailable <= 0 || liveAvailable < pkg.robux;
+                        return (
+                          <button
+                            key={pkg.id}
+                            type="button"
+                            onClick={() => handleBuyNow(pkg)}
+                            className={`text-left rounded-2xl bg-[#110F1B] border p-4 flex items-center gap-3.5 transition-colors ${
+                              isPkgOutOfStock
+                                ? 'border-red-500/20 hover:border-red-500/45'
+                                : 'border-white/[0.06] hover:border-[#764AF1]/50'
+                            }`}
+                          >
+                            <div className="w-12 h-12 rounded-xl bg-[#161422] border border-white/[0.06] overflow-hidden shrink-0">
+                              <ResilientImage
+                                src={pkg.image?.trim() || DEFAULT_PRODUCT_IMAGE}
+                                alt={pkg.title}
+                                title={pkg.title}
+                                className="w-full h-full object-cover"
+                              />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-sm font-semibold text-zinc-100 truncate">
+                                {pkg.title}
+                              </div>
+                              <div className="flex items-center justify-between gap-2 mt-1 text-xs">
+                                <span className="font-mono font-semibold text-zinc-300 tabular-nums">
+                                  ৳{pkg.priceBdt}.00
+                                </span>
+                                <span
+                                  className={`text-[11px] font-medium whitespace-nowrap ${
+                                    isPkgOutOfStock ? 'text-red-400' : 'text-emerald-400'
+                                  }`}
+                                >
+                                  {isPkgOutOfStock ? 'Out of Stock' : 'Available'}
+                                </span>
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
               );
             })()}
           </div>
@@ -3682,7 +3968,6 @@ export default function App() {
             isOpen={isAuthModalOpen}
             initialMode={authModalMode}
             noticeMessage={authNotice}
-            users={users}
             onClose={() => {
               setIsAuthModalOpen(false);
               setAuthNotice(null);

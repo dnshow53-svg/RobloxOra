@@ -15,6 +15,8 @@ const KEYS = {
   PACKAGES: 'bloxmint_packages_v1',
   USERS: 'bloxmint_users_v1',
   SESSION: 'bloxmint_session_v1',
+  CUSTOMER_TOKEN: 'robuxora_user_token_v1',
+  ADMIN_TOKEN: 'robuxora_admin_token_v1',
   ORDERS: 'bloxmint_orders_v1',
   GROUP_SETTINGS: 'bloxmint_group_settings_v1',
   TIMER_PREFIX: 'bloxmint_timer_v2_',
@@ -66,11 +68,20 @@ export function savePackages(packages: RobuxPackage[]): void {
 }
 
 export function loadUsers(): RegisteredUser[] {
-  return safeRead<RegisteredUser[]>(KEYS.USERS, []);
+  return safeRead<RegisteredUser[]>(KEYS.USERS, []).map((u) => {
+    const rest = { ...u };
+    delete rest.password;
+    return rest;
+  });
 }
 
 export function saveUsers(users: RegisteredUser[]): void {
-  safeWrite(KEYS.USERS, users);
+  const sanitized = users.map((u) => {
+    const rest = { ...u };
+    delete rest.password;
+    return rest;
+  });
+  safeWrite(KEYS.USERS, sanitized);
 }
 
 export function loadSession(): SessionState {
@@ -86,6 +97,48 @@ export function saveSession(session: SessionState): void {
     window.localStorage.removeItem(KEYS.SESSION);
   } else {
     safeWrite(KEYS.SESSION, session);
+  }
+}
+
+export function loadCustomerToken(): string | null {
+  try {
+    const raw = window.localStorage.getItem(KEYS.CUSTOMER_TOKEN);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCustomerToken(token: string | null): void {
+  try {
+    if (!token) {
+      window.localStorage.removeItem(KEYS.CUSTOMER_TOKEN);
+    } else {
+      window.localStorage.setItem(KEYS.CUSTOMER_TOKEN, token);
+    }
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export function loadAdminToken(): string | null {
+  try {
+    const raw = window.sessionStorage.getItem(KEYS.ADMIN_TOKEN);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveAdminToken(token: string | null): void {
+  try {
+    if (!token) {
+      window.sessionStorage.removeItem(KEYS.ADMIN_TOKEN);
+    } else {
+      window.sessionStorage.setItem(KEYS.ADMIN_TOKEN, token);
+    }
+  } catch {
+    // ignore storage failures
   }
 }
 

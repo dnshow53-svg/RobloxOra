@@ -31,7 +31,6 @@ import {
   Zap,
 } from 'lucide-react';
 import {
-  ADMIN_EMAIL,
   GroupSettings,
   OrderRecord,
   OrderStatus,
@@ -43,6 +42,7 @@ import {
   formatCountdown,
   getSecurityHoldProgress,
   normalizeOrderStatus,
+  sanitizeImageUrl,
 } from '../data/packages';
 import { RobuxMark } from './RobuxIcon';
 
@@ -53,6 +53,7 @@ interface AdminDashboardProps {
   verifiedPayments: VerifiedPaymentRecord[];
   paymentSecurityLogs?: PaymentSecurityLog[];
   adminToken?: string | null;
+  adminEmail?: string | null;
   groupSettings: GroupSettings;
   isCloudConnected: boolean;
   connectedCloudEmail: string | null;
@@ -83,12 +84,8 @@ type RevenueWindow = 'All' | '6M' | '30D' | '7D';
 
 export const DEFAULT_PRODUCT_IMAGE = '/src/assets/images/pkg_starter_vault_1795779453204.jpg';
 
-const sanitizeImage = (url?: string): string => {
-  if (typeof url !== 'string') return DEFAULT_PRODUCT_IMAGE;
-  const trimmed = url.trim();
-  if (!trimmed) return DEFAULT_PRODUCT_IMAGE;
-  return trimmed;
-};
+const sanitizeImage = (url?: string): string =>
+  sanitizeImageUrl(url, DEFAULT_PRODUCT_IMAGE);
 
 async function compressImageToDataUrl(file: File): Promise<string> {
   const objectUrl = URL.createObjectURL(file);
@@ -194,6 +191,7 @@ export function AdminDashboard({
   verifiedPayments,
   paymentSecurityLogs = [],
   adminToken = null,
+  adminEmail = null,
   groupSettings,
   isCloudConnected,
   connectedCloudEmail,
@@ -982,7 +980,7 @@ export function AdminDashboard({
                       Store Admin
                     </div>
                     <div className="text-[11px] text-zinc-400 truncate">
-                      {connectedCloudEmail || ADMIN_EMAIL}
+                      {connectedCloudEmail || adminEmail || 'Store Owner'}
                     </div>
                   </div>
                 </div>
@@ -1061,8 +1059,7 @@ export function AdminDashboard({
                     <p className="font-medium text-emerald-300">
                       Cloud Database Connected (Firestore) — Items &amp; Orders save permanently
                     </p>
-                  ) : connectedCloudEmail &&
-                    connectedCloudEmail.toLowerCase() !== ADMIN_EMAIL.toLowerCase() ? (
+                  ) : connectedCloudEmail ? (
                     <p className="font-medium text-amber-300">
                       Signed into Google as {connectedCloudEmail}. Switch to the store owner Google account to enable permanent Cloud saving.
                     </p>

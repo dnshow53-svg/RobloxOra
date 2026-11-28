@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { AlertTriangle, Lock, Shield, UserPlus, X } from 'lucide-react';
-import { ADMIN_EMAIL, RegisteredUser } from '../data/packages';
+import { RegisteredUser } from '../data/packages';
 
 export type AuthModalMode = 'signin' | 'signup' | 'admin';
 
@@ -9,10 +9,9 @@ interface AuthModalProps {
   isOpen: boolean;
   initialMode?: AuthModalMode;
   noticeMessage?: string | null;
-  users: RegisteredUser[];
   onClose: () => void;
-  onUserSignIn: (user: RegisteredUser) => void;
-  onUserSignUp: (newUser: RegisteredUser) => void;
+  onUserSignIn: (user: RegisteredUser, token: string) => void;
+  onUserSignUp: (newUser: RegisteredUser, token: string) => void;
   onAdminSignIn: (email: string, token: string) => void;
 }
 
@@ -20,7 +19,6 @@ export function AuthModal({
   isOpen,
   initialMode = 'signin',
   noticeMessage = null,
-  users,
   onClose,
   onUserSignIn,
   onUserSignUp,
@@ -32,12 +30,14 @@ export function AuthModal({
   // Sign In fields
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [isSubmittingUserLogin, setIsSubmittingUserLogin] = useState(false);
 
   // Sign Up fields
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
   const [regPhone, setRegPhone] = useState('');
   const [regPassword, setRegPassword] = useState('');
+  const [isSubmittingSignUp, setIsSubmittingSignUp] = useState(false);
 
   // Admin fields
   const [adminEmail, setAdminEmail] = useState('');
@@ -47,6 +47,14 @@ export function AuthModal({
   useEffect(() => {
     if (isOpen) {
       setMode(initialMode);
+      setError(null);
+      setAdminEmail('');
+      setAdminPassword('');
+    } else {
+      setLoginPassword('');
+      setRegPassword('');
+      setAdminEmail('');
+      setAdminPassword('');
       setError(null);
     }
   }, [isOpen, initialMode]);
@@ -63,29 +71,54 @@ export function AuthModal({
   const switchMode = (next: AuthModalMode) => {
     setMode(next);
     setError(null);
-    if (next === 'admin' && !adminEmail) {
-      setAdminEmail('dnshow53@gmail.com');
-    }
+    setAdminEmail('');
+    setAdminPassword('');
+    setLoginPassword('');
+    setRegPassword('');
   };
 
-  const handleUserSignInSubmit = (e: FormEvent) => {
+  const handleUserSignInSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (isSubmittingUserLogin) return;
     const cleanEmail = loginEmail.trim().toLowerCase();
-    const found = users.find(
-      (u) => u.email.toLowerCase() === cleanEmail && u.password === loginPassword
-    );
-    if (!found) {
-      setError('Invalid Gmail or password. Please check your credentials or create an account.');
+    if (!cleanEmail || !loginPassword) {
+      setError('Please enter your Gmail and password.');
       return;
     }
+    setIsSubmittingUserLogin(true);
     setError(null);
-    setLoginPassword('');
-    onUserSignIn(found);
-    onClose();
+    try {
+      const res = await fetch('/api/users/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, password: loginPassword }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        user?: RegisteredUser;
+        token?: string;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok || !data.user || !data.token) {
+        setError(
+          data?.error ||
+            'Invalid Gmail or password. Please check your credentials or create an account.'
+        );
+        return;
+      }
+      setLoginPassword('');
+      onUserSignIn(data.user, data.token);
+      onClose();
+    } catch {
+      setError('Unable to reach server to verify your account.');
+    } finally {
+      setIsSubmittingUserLogin(false);
+    }
   };
 
-  const handleSignUpSubmit = (e: FormEvent) => {
+  const handleSignUpSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (isSubmittingSignUp) return;
     const cleanName = regName.trim();
     const cleanEmail = regEmail.trim().toLowerCase();
     const cleanPhone = regPhone.trim();
@@ -95,46 +128,61 @@ export function AuthModal({
       return;
     }
 
-    if (cleanEmail === ADMIN_EMAIL.toLowerCase()) {
-      setError('This email is reserved. Please use a customer Gmail address.');
-      return;
-    }
-
-    const exists = users.some((u) => u.email.toLowerCase() === cleanEmail);
-    if (exists) {
-      setError('An account with this Gmail already exists. Please sign in instead.');
-      return;
-    }
-
-    const newUser: RegisteredUser = {
-      id: `usr-${Date.now()}`,
-      name: cleanName,
-      email: cleanEmail,
-      phone: cleanPhone,
-      password: regPassword,
-      createdAt: new Date().toISOString(),
-    };
-
+    setIsSubmittingSignUp(true);
     setError(null);
-    setRegName('');
-    setRegEmail('');
-    setRegPhone('');
-    setRegPassword('');
-    onUserSignUp(newUser);
-    onClose();
+    try {
+      const newUserPayload: RegisteredUser = {
+        id: `usr-${Date.now()}`,
+        name: cleanName,
+        email: cleanEmail,
+        phone: cleanPhone,
+        password: regPassword,
+        updatedAtMs: Date.now(),
+        createdAt: new Date().toISOString(),
+      };
+      const res = await fetch('/api/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newUserPayload),
+      });
+      const data = (await res.json().catch(() => null)) as
+        | (RegisteredUser & { token?: string; error?: string })
+        | null;
+      if (!res.ok || !data || !data.email || !data.token) {
+        setError(
+          data?.error || 'Could not create your account. Please verify your details and try again.'
+        );
+        return;
+      }
+      const { token, ...createdUser } = data;
+      setRegName('');
+      setRegEmail('');
+      setRegPhone('');
+      setRegPassword('');
+      onUserSignUp(createdUser, token);
+      onClose();
+    } catch {
+      setError('Unable to reach server to create your account.');
+    } finally {
+      setIsSubmittingSignUp(false);
+    }
   };
 
   const handleAdminSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (isSubmittingAdmin) return;
     const cleanEmail = adminEmail.trim().toLowerCase();
+    if (!cleanEmail || !adminPassword) {
+      setError('Please enter your admin email and password.');
+      return;
+    }
     setIsSubmittingAdmin(true);
     setError(null);
     try {
       const res = await fetch('/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: cleanEmail || ADMIN_EMAIL, password: adminPassword }),
+        body: JSON.stringify({ email: cleanEmail, password: adminPassword }),
       });
       const data = (await res.json().catch(() => null)) as {
         ok?: boolean;
@@ -143,39 +191,21 @@ export function AuthModal({
         error?: string;
       } | null;
       if (!res.ok || !data?.ok || !data?.token) {
-        if (adminPassword.trim() === 'abdullah1029@#$') {
-          const fallbackToken = `admin-token-${Date.now()}`;
-          setError(null);
-          setAdminEmail('');
-          setAdminPassword('');
-          onAdminSignIn(cleanEmail || ADMIN_EMAIL, fallbackToken);
-          onClose();
-          return;
-        }
         if (data?.error) {
           setError(data.error);
         } else if (res.status === 401) {
           setError('Invalid Admin email or password.');
         } else {
-          setError(`Admin verification failed (HTTP ${res.status}). Please redeploy or check server logs.`);
+          setError(`Admin verification failed (HTTP ${res.status}).`);
         }
         return;
       }
       setError(null);
       setAdminEmail('');
       setAdminPassword('');
-      onAdminSignIn(data.email || ADMIN_EMAIL, data.token);
+      onAdminSignIn(data.email || cleanEmail, data.token);
       onClose();
     } catch {
-      if (adminPassword.trim() === 'abdullah1029@#$') {
-        const fallbackToken = `admin-token-${Date.now()}`;
-        setError(null);
-        setAdminEmail('');
-        setAdminPassword('');
-        onAdminSignIn(cleanEmail || ADMIN_EMAIL, fallbackToken);
-        onClose();
-        return;
-      }
       setError('Unable to reach server to verify admin credentials.');
     } finally {
       setIsSubmittingAdmin(false);
@@ -258,7 +288,7 @@ export function AuthModal({
               )}
 
               {mode === 'signin' && (
-                <form onSubmit={handleUserSignInSubmit} className="space-y-4">
+                <form onSubmit={(e) => void handleUserSignInSubmit(e)} className="space-y-4">
                   <div>
                     <label htmlFor="login-email" className="block text-xs font-medium text-zinc-300 mb-1.5">
                       Gmail
@@ -291,9 +321,10 @@ export function AuthModal({
 
                   <button
                     type="submit"
-                    className="w-full min-h-[44px] rounded-full bg-[#764AF1] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#855DF7] transition-colors"
+                    disabled={isSubmittingUserLogin}
+                    className="w-full min-h-[44px] rounded-full bg-[#764AF1] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#855DF7] transition-colors disabled:opacity-60"
                   >
-                    Sign In
+                    {isSubmittingUserLogin ? 'Signing In...' : 'Sign In'}
                   </button>
 
                   {/* Directly below Sign In button: Create an Account */}
@@ -311,7 +342,7 @@ export function AuthModal({
               )}
 
               {mode === 'signup' && (
-                <form onSubmit={handleSignUpSubmit} className="space-y-4">
+                <form onSubmit={(e) => void handleSignUpSubmit(e)} className="space-y-4">
                   <div>
                     <label htmlFor="reg-name" className="block text-xs font-medium text-zinc-300 mb-1.5">
                       Full Name
@@ -374,9 +405,10 @@ export function AuthModal({
 
                   <button
                     type="submit"
-                    className="w-full min-h-[44px] rounded-full bg-[#764AF1] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#855DF7] transition-colors"
+                    disabled={isSubmittingSignUp}
+                    className="w-full min-h-[44px] rounded-full bg-[#764AF1] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#855DF7] transition-colors disabled:opacity-60"
                   >
-                    Create Account &amp; Sign In
+                    {isSubmittingSignUp ? 'Creating Account...' : 'Create Account & Sign In'}
                   </button>
 
                   <div className="text-center pt-1">
@@ -392,7 +424,7 @@ export function AuthModal({
               )}
 
               {mode === 'admin' && (
-                <form onSubmit={handleAdminSubmit} className="space-y-4">
+                <form onSubmit={(e) => void handleAdminSubmit(e)} autoComplete="off" className="space-y-4">
                   <div className="rounded-lg bg-[#161422] border border-amber-400/20 p-3.5 flex items-center gap-2.5 text-xs text-amber-300">
                     <Shield className="w-4 h-4 shrink-0" aria-hidden="true" />
                     <span>Restricted Website Owner / Admin Login</span>
@@ -409,7 +441,7 @@ export function AuthModal({
                       required
                       value={adminEmail}
                       onChange={(e) => setAdminEmail(e.target.value)}
-                      placeholder="Enter admin email (dnshow53@gmail.com)"
+                      placeholder="Enter admin email"
                       autoComplete="off"
                       className="w-full min-h-[44px] rounded-lg bg-[#0A090F] border border-white/10 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#764AF1] focus:ring-1 focus:ring-[#764AF1]"
                     />

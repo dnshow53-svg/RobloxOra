@@ -8,11 +8,28 @@ export const WEBHOOK_MAX_SKEW_MS: number;
 export const NONCE_TTL_MS: number;
 
 export function withPaymentLock<T>(fn: () => Promise<T> | T): Promise<T>;
+export function verifyAdminEmail(candidate: string): boolean;
 export function verifyAdminPassword(candidate: string): boolean;
+export function hashCustomerPassword(plainPassword: string): string;
+export function verifyCustomerPassword(candidate: string, storedPassword: string): boolean;
+export function sanitizeUserForClient<T extends Record<string, any>>(user: T): Omit<T, 'password'>;
 export function createAdminToken(email?: string): string;
 export function verifyAdminTokenString(token: string): Record<string, unknown> | null;
+export function createCustomerToken(user: { id?: string; email?: string }): string;
+export function verifyCustomerTokenString(token: string): { userId: string; email: string; role: string; exp: number } | null;
 export function extractBearerToken(req: unknown): string;
 export function isAdminRequest(req: unknown): boolean;
+export function getCustomerSessionFromRequest(req: unknown): { userId: string; email: string; role: string; exp: number } | null;
+export function checkRateLimit(
+  bucketKey: string,
+  maxAttempts?: number,
+  windowMs?: number
+): { allowed: boolean; remaining: number; retryAfterSec: number };
+export function resetRateLimit(bucketKey: string): void;
+export function applySecurityHeaders(res: unknown, isApi?: boolean): void;
+export function isSafeImageUrl(rawUrl: string): boolean;
+export function isSafeRobloxGroupUrl(rawUrl: string): boolean;
+export function hasValidImageMagicBytes(buffer: Buffer, ext: string): boolean;
 export function verifyFirebaseAdminIdToken(idToken: string): Promise<Record<string, unknown> | null>;
 export function normalizeMethodName(method: string): 'Nagad' | 'Rocket' | 'bKash';
 export function normalizePhoneNumber(rawPhone: string): string;
@@ -43,7 +60,11 @@ export function verifyWebhookRequest(
   store: Record<string, any>
 ): { ok: boolean; status?: number; category?: string; eventType?: string; error?: string };
 export function normalizeSecurityDatabaseFields<T>(store: T): T;
-export function getPublicStoreView<T>(store: T, isAdmin?: boolean): T;
+export function sanitizeOrderForPublicFeed(order: Record<string, any>): Record<string, any>;
+export function getPublicStoreView<T>(
+  store: T,
+  viewer?: boolean | { isAdmin?: boolean; customerEmail?: string }
+): T;
 export function findDuplicateTrxRecord(
   store: Record<string, any>,
   normalizedTrxId: string,

@@ -24,7 +24,6 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import {
-  ADMIN_EMAIL,
   GroupSettings,
   OrderRecord,
   PaymentSecurityLog,
@@ -318,11 +317,15 @@ export function subscribeUserOrders(
 
 // ---------- RobuxOra Storefront Cloud Persistence (Firestore) ----------
 
-export function isFirebaseAdminConnected(user: User | null): boolean {
+export function isFirebaseAdminConnected(
+  user: User | null,
+  serverVerifiedAdminEmail?: string | null
+): boolean {
   return Boolean(
     user &&
       user.emailVerified &&
-      user.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()
+      serverVerifiedAdminEmail &&
+      user.email?.toLowerCase() === serverVerifiedAdminEmail.toLowerCase()
   );
 }
 

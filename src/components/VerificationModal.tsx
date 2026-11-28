@@ -22,6 +22,7 @@ import {
   RobuxPackage,
   VerificationTimerState,
   formatCountdown,
+  sanitizeGroupUrl,
 } from '../data/packages';
 import { RestockCountdownCard } from './RestockCountdownCard';
 import { RobuxMark } from './RobuxIcon';
@@ -251,7 +252,7 @@ export function VerificationModal({
                     </div>
 
                     <a
-                      href={groupSettings.groupUrl}
+                      href={sanitizeGroupUrl(groupSettings.groupUrl)}
                       target="_blank"
                       rel="noopener noreferrer"
                       onClick={onGroupLinkClick}
