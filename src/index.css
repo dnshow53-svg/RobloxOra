@@ -434,7 +434,10 @@ html.theme-light .bg-\[\#0A090F\]\/85 {
 
 html.theme-light .bg-\[\#131820\],
 html.theme-light .bg-\[\#110F1B\],
-html.theme-light .bg-\[\#13111E\] {
+html.theme-light .bg-\[\#13111E\],
+html.theme-light .bg-\[\#110E15\],
+html.theme-light .bg-\[\#130F1A\],
+html.theme-light .bg-\[\#141019\] {
   background-color: #ffffff;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
 }
@@ -444,8 +447,13 @@ html.theme-light .bg-\[\#161422\],
 html.theme-light .bg-\[\#171522\],
 html.theme-light .bg-\[\#181524\],
 html.theme-light .bg-\[\#191625\],
-html.theme-light .bg-\[\#1C1928\] {
+html.theme-light .bg-\[\#1C1928\],
+html.theme-light .bg-\[\#09070B\] {
   background-color: #f4f3fa;
+}
+
+html.theme-light .text-\[\#E6C7DC\] {
+  color: #6d28d9;
 }
 
 html.theme-light .bg-white\/\[0\.04\] {
@@ -615,6 +623,18 @@ html.theme-light .admin-obsidian-shell .text-amber-400 {
 html.theme-light .admin-obsidian-shell .text-red-300,
 html.theme-light .admin-obsidian-shell .text-red-400 {
   color: #fca5a5;
+}
+
+html.theme-light .admin-obsidian-shell .bg-\[\#09070B\] {
+  background-color: #09070B;
+}
+
+html.theme-light .admin-obsidian-shell .bg-\[\#130F1A\] {
+  background-color: #130F1A;
+}
+
+html.theme-light .admin-obsidian-shell .text-\[\#E6C7DC\] {
+  color: #E6C7DC;
 }
 
 html.theme-light .admin-obsidian-shell .text-sky-300 {

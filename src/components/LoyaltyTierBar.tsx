@@ -214,7 +214,7 @@ export function LoyaltyTierBar({
             </div>
 
             {/* 4 Milestones Nodes on the Bar */}
-            <div className="relative mt-3 grid grid-cols-4 gap-2 sm:gap-4">
+            <div className="relative mt-3 grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-4">
               {LOYALTY_TIERS.slice(1).map((tier) => {
                 const isReached = totalSpendBdt >= tier.minSpendBdt;
                 const isCurrent = currentTier.id === tier.id;

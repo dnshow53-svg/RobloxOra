@@ -778,13 +778,60 @@ export function normalizeSecurityDatabaseFields(store) {
     }
   }
 
+  const welcomeEmailSentEmails =
+    store.welcomeEmailSentEmails &&
+    typeof store.welcomeEmailSentEmails === 'object' &&
+    !Array.isArray(store.welcomeEmailSentEmails)
+      ? { ...store.welcomeEmailSentEmails }
+      : {};
+
+  if (Array.isArray(store.users)) {
+    for (const u of store.users) {
+      const cleanEmail = String(u?.email || '').trim().toLowerCase();
+      if (cleanEmail && !welcomeEmailSentEmails[cleanEmail]) {
+        welcomeEmailSentEmails[cleanEmail] = String(u.createdAt || new Date().toISOString());
+      }
+    }
+  }
+
   store.usedTrxIds = usedTrxIds;
+  store.welcomeEmailSentEmails = welcomeEmailSentEmails;
   store.paymentSecurityLogs = Array.isArray(store.paymentSecurityLogs)
     ? store.paymentSecurityLogs.slice(0, MAX_SECURITY_LOGS)
     : [];
   pruneWebhookNonces(store);
   store.schemaVersion = 2;
   return store;
+}
+
+export function hasWelcomeEmailBeenSent(store, email) {
+  const key = String(email || '').trim().toLowerCase();
+  if (!key) return true;
+  if (store?.welcomeEmailSentEmails && store.welcomeEmailSentEmails[key]) {
+    return true;
+  }
+  if (
+    Array.isArray(store?.users) &&
+    store.users.some((u) => String(u?.email || '').trim().toLowerCase() === key && u?.welcomeEmailSent)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function markWelcomeEmailSent(store, email) {
+  const key = String(email || '').trim().toLowerCase();
+  if (!key) return;
+  if (
+    !store.welcomeEmailSentEmails ||
+    typeof store.welcomeEmailSentEmails !== 'object' ||
+    Array.isArray(store.welcomeEmailSentEmails)
+  ) {
+    store.welcomeEmailSentEmails = {};
+  }
+  if (!store.welcomeEmailSentEmails[key]) {
+    store.welcomeEmailSentEmails[key] = new Date().toISOString();
+  }
 }
 
 export function sanitizeOrderForPublicFeed(order) {
@@ -831,7 +878,17 @@ export function getPublicStoreView(store, viewer = false) {
     : [];
   const ownIds = new Set(ownOrders.map((o) => o.id));
   const feedOrders = allOrders
-    .filter((o) => !ownIds.has(o.id) && String(o?.status || '').toLowerCase() !== 'cancelled')
+    .filter((o) => {
+      if (ownIds.has(o.id)) return false;
+      const statusLower = String(o?.status || '').trim().toLowerCase();
+      return (
+        (statusLower === 'pending' ||
+          statusLower === 'queued' ||
+          statusLower === 'approved' ||
+          statusLower === 'completed') &&
+        Number(o?.priceBdt) > 0
+      );
+    })
     .slice(0, 8)
     .map(sanitizeOrderForPublicFeed);
 

@@ -61,6 +61,8 @@ export function verifyWebhookRequest(
   store: Record<string, any>
 ): { ok: boolean; status?: number; category?: string; eventType?: string; error?: string };
 export function normalizeSecurityDatabaseFields<T>(store: T): T;
+export function hasWelcomeEmailBeenSent(store: Record<string, any>, email: string): boolean;
+export function markWelcomeEmailSent(store: Record<string, any>, email: string): void;
 export function sanitizeOrderForPublicFeed(order: Record<string, any>): Record<string, any>;
 export function getPublicStoreView<T>(
   store: T,

@@ -111,6 +111,7 @@ const AdminDashboard = lazy(() =>
   import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
 );
 import { RestockCountdownCard } from './components/RestockCountdownCard';
+import { RobuxBoard } from './components/RobuxBoard';
 
 export const DEFAULT_PRODUCT_IMAGE = '/src/assets/images/pkg_starter_vault_1795779453204.jpg';
 
@@ -121,7 +122,9 @@ function sanitizeImage(url?: string): string {
 const VAULT_ARTWORKS = [DEFAULT_PRODUCT_IMAGE];
 
 function formatRelativeAgo(isoString: string): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(isoString).getTime()) / 1000));
+  const parsedMs = new Date(isoString).getTime();
+  if (Number.isNaN(parsedMs)) return 'just now';
+  const diffSec = Math.max(0, Math.floor((Date.now() - parsedMs) / 1000));
   if (diffSec < 90) return 'just now';
   const mins = Math.floor(diffSec / 60);
   if (mins < 60) return `${mins} min`;
@@ -142,7 +145,7 @@ const FAQ_ITEMS = [
   },
   {
     q: 'Do my account, profile edits, packages, orders, and timer stay saved?',
-    a: 'Yes. Customer registrations, profile updates, Admin package & group settings, order statuses, and your active 15-day timer persist automatically in browser localStorage.',
+    a: 'Yes. Customer accounts, profile edits, Admin package & group settings, order statuses, and your active 15-day timer sync automatically across devices via cloud storage.',
   },
 ];
 
@@ -1997,7 +2000,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!isAdmin || !firebaseUser || !firebaseUser.emailVerified) {
+    if (!isAdmin || !adminToken || !firebaseUser || !firebaseUser.emailVerified) {
       setVerifiedCloudAdminEmail(null);
       return;
     }
@@ -2005,9 +2008,12 @@ export default function App() {
     void (async () => {
       try {
         const firebaseIdToken = await firebaseUser.getIdToken();
-        const res = await fetch('/api/admin/login', {
+        const res = await fetch('/api/admin/verify-cloud', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
           body: JSON.stringify({ firebaseIdToken }),
         });
         if (!res.ok) {
@@ -2015,7 +2021,6 @@ export default function App() {
           return;
         }
         const data = (await res.json().catch(() => ({}))) as {
-          token?: string;
           email?: string;
         };
         if (cancelled) return;
@@ -2024,12 +2029,6 @@ export default function App() {
           firebaseUser.email ||
           null;
         setVerifiedCloudAdminEmail(verifiedEmail);
-        if (data.token && !adminTokenRef.current) {
-          adminTokenRef.current = data.token;
-          setAdminToken(data.token);
-          saveAdminToken(data.token);
-          void syncFromServer();
-        }
       } catch {
         if (!cancelled) setVerifiedCloudAdminEmail(null);
       }
@@ -2037,7 +2036,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [isAdmin, firebaseUser, syncFromServer]);
+  }, [isAdmin, adminToken, firebaseUser]);
 
   const handleConnectCloud = async (forceSelect = false) => {
     try {
@@ -2361,6 +2360,7 @@ export default function App() {
         method: 'PATCH',
         headers: getAdminAuthHeaders(),
         body: JSON.stringify({
+          robux: updatedPkg.robux,
           title: updatedPkg.title,
           tierLabel: updatedPkg.tierLabel,
           category: updatedPkg.category,
@@ -3630,8 +3630,24 @@ export default function App() {
           </div>
         ) : (
           <div className="space-y-0">
+        {/* LIVE ROBUX BOARD AT START OF WEBSITE */}
+        <div className="hero-cosmic-canvas">
+          <RobuxBoard
+            groupSettings={groupSettings}
+            packages={packages}
+            onQuickAction={() => {
+              const primaryPkg = selectedPackage || packages[0] || null;
+              if (primaryPkg && (groupSettings?.availableRobux ?? 25400) > 0) {
+                handleBuyNow(primaryPkg);
+              } else {
+                document.getElementById('packages')?.scrollIntoView({ behavior: 'smooth' });
+              }
+            }}
+          />
+        </div>
+
         {/* 1. CURVED COSMIC HERO SECTION */}
-        <section className="hero-cosmic-canvas relative overflow-hidden pt-12 pb-20 sm:pt-16 sm:pb-24">
+        <section className="hero-cosmic-canvas relative overflow-hidden pt-10 pb-20 sm:pt-12 sm:pb-24">
           <div className="max-w-6xl mx-auto px-6 relative z-10">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
               <div className="lg:col-span-6 flex flex-col justify-center space-y-6">
@@ -3923,7 +3939,8 @@ export default function App() {
                 { id: string; packageTitle: string; priceBdt: number; createdAt: string }
               >();
               for (const ord of orders) {
-                if (normalizeOrderStatus(ord.status) !== 'Cancelled') {
+                const st = normalizeOrderStatus(ord.status);
+                if ((st === 'Pending' || st === 'Approved' || st === 'Completed') && ord.priceBdt > 0) {
                   feedMap.set(ord.id, {
                     id: ord.id,
                     packageTitle: ord.packageTitle,
@@ -4338,9 +4355,9 @@ export default function App() {
       )}
 
       {/* Need Help? Floating Button & Support Popup */}
-      <div className="fixed bottom-6 right-6 z-50">
+      <div className="fixed bottom-6 left-6 z-50">
         {isHelpMenuOpen && (
-          <div className="absolute bottom-16 right-0 w-64 rounded-2xl bg-[#17131D] border border-white/15 p-3.5 shadow-2xl space-y-2.5 animate-in fade-in slide-in-from-bottom-2 duration-200">
+          <div className="absolute bottom-16 left-0 w-64 rounded-2xl bg-[#17131D] border border-white/15 p-3.5 shadow-2xl space-y-2.5 animate-in fade-in slide-in-from-bottom-2 duration-200">
             <div className="flex items-center justify-between border-b border-white/10 pb-2">
               <span className="text-xs font-semibold text-white">Need Help &amp; Support?</span>
               <button
@@ -4368,7 +4385,7 @@ export default function App() {
               </div>
             </a>
             <a
-              href="https://instagram.com/robuxora"
+              href="https://www.instagram.com/dellerora980?hvrq=MWw1amYwNWIwem90bg=="
               target="_blank"
               rel="noreferrer"
               onClick={() => setIsHelpMenuOpen(false)}
@@ -4379,7 +4396,7 @@ export default function App() {
               </div>
               <div>
                 <div className="text-white font-semibold">Instagram Profile</div>
-                <div className="text-[11px] text-zinc-400 font-mono">@robuxora</div>
+                <div className="text-[11px] text-zinc-400 font-mono">@dellerora980</div>
               </div>
             </a>
           </div>

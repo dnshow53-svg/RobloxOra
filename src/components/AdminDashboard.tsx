@@ -253,6 +253,7 @@ export function AdminDashboard({
   const [editingPkgId, setEditingPkgId] = useState<string | null>(null);
   const [editCategory, setEditCategory] = useState('Robux');
   const [editTitle, setEditTitle] = useState('');
+  const [editRobux, setEditRobux] = useState('');
   const [editBdt, setEditBdt] = useState('');
   const [editTag, setEditTag] = useState('');
   const [editImage, setEditImage] = useState('');
@@ -671,6 +672,7 @@ export function AdminDashboard({
     setEditingPkgId(pkg.id);
     setEditCategory(pkg.category || 'Robux');
     setEditTitle(pkg.title);
+    setEditRobux(String(pkg.robux || 0));
     setEditBdt(String(pkg.priceBdt));
     setEditTag(pkg.deliveryNote);
     setEditImage(sanitizeImage(pkg.image));
@@ -683,17 +685,24 @@ export function AdminDashboard({
       setPkgError('Price (BDT) must be greater than 0.');
       return;
     }
+    const parsedRobux = Number(editRobux);
+    const nextRobux =
+      editRobux.trim() !== '' && Number.isFinite(parsedRobux) && parsedRobux >= 0
+        ? Math.round(parsedRobux)
+        : pkg.robux;
     setPkgError(null);
+    const nextTitle = editTitle.trim() || pkg.title;
     await onUpdatePackage({
       ...pkg,
-      title: editTitle.trim() || pkg.title,
+      robux: nextRobux,
+      title: nextTitle,
       category: editCategory.trim() || pkg.category || 'Robux',
       priceBdt: bdt,
       deliveryNote: editTag.trim() || pkg.deliveryNote,
       image: sanitizeImage(editImage),
     });
     setEditingPkgId(null);
-    setPkgNotice(`Updated "${editTitle || pkg.title}" (৳${bdt} BDT).`);
+    setPkgNotice(`Updated "${nextTitle}" (৳${bdt} BDT).`);
   };
 
   const handleGroupSubmit = async (e: FormEvent) => {
@@ -1829,7 +1838,39 @@ export function AdminDashboard({
 
                               {isEditing && (
                                 <div className="space-y-3 pt-2.5 border-t border-white/[0.06]">
-                                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                    <input
+                                      type="text"
+                                      aria-label="Edit item title"
+                                      value={editTitle}
+                                      onChange={(e) => setEditTitle(e.target.value)}
+                                      placeholder="Item Title"
+                                      className="min-h-[36px] rounded-lg bg-[#09070B] border border-white/15 px-2.5 py-1 text-xs text-zinc-100"
+                                    />
+                                    <select
+                                      aria-label="Edit item category"
+                                      value={editCategory}
+                                      onChange={(e) => setEditCategory(e.target.value)}
+                                      className="min-h-[36px] rounded-lg bg-[#09070B] border border-white/15 px-2.5 py-1 text-xs text-zinc-100"
+                                    >
+                                      <option value="Robux">Robux</option>
+                                      <option value="BloxFruits">BloxFruits</option>
+                                      <option value="MM2">MM2</option>
+                                      <option value="BloxFruit Physical Fruit">BloxFruit Physical Fruit</option>
+                                      <option value="Rivals">Rivals</option>
+                                      <option value="Gift Card's">Gift Card's</option>
+                                    </select>
+                                  </div>
+                                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      aria-label="Edit robux amount"
+                                      value={editRobux}
+                                      onChange={(e) => setEditRobux(e.target.value)}
+                                      placeholder="Robux Amount"
+                                      className="min-h-[36px] rounded-lg bg-[#09070B] border border-white/15 px-2.5 py-1 text-xs text-zinc-100"
+                                    />
                                     <input
                                       type="number"
                                       min={1}

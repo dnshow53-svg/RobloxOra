@@ -105,7 +105,7 @@ testConnection();
 
 export interface PersistedVerification {
   userId: string;
-  packageId: 'pkg-400' | 'pkg-800' | 'pkg-1700';
+  packageId: string;
   robloxUsername: string;
   hasClickedGroupLink: boolean;
   hasConfirmedCheckbox: boolean;
@@ -117,7 +117,7 @@ export interface PersistedOrder {
   id: string;
   userId: string;
   orderNumber: string;
-  packageId: 'pkg-400' | 'pkg-800' | 'pkg-1700';
+  packageId: string;
   packageTitle: string;
   robuxAmount: number;
   priceUsd: number;
@@ -142,18 +142,24 @@ export async function signInWithGoogleAccount(): Promise<User> {
   return credential.user;
 }
 
-export async function signInCustomerWithGoogle(): Promise<User> {
+export async function signInCustomerWithGoogle(): Promise<{
+  user: User;
+  isReturningCloudUser: boolean;
+}> {
   googleProvider.setCustomParameters({ prompt: 'select_account' });
   const credential = await signInWithPopup(auth, googleProvider);
-  await ensureUserProfile(credential.user);
-  return credential.user;
+  const createdNewProfile = await ensureUserProfile(credential.user);
+  return {
+    user: credential.user,
+    isReturningCloudUser: !createdNewProfile,
+  };
 }
 
 export async function signOutAccount(): Promise<void> {
   await signOut(auth);
 }
 
-export async function ensureUserProfile(user: User): Promise<void> {
+export async function ensureUserProfile(user: User): Promise<boolean> {
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   const safeName = (user.displayName || user.email?.split('@')[0] || 'Player')
@@ -169,14 +175,17 @@ export async function ensureUserProfile(user: User): Promise<void> {
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      return true;
     } else {
       await updateDoc(ref, {
         displayName: safeName || 'Player',
         updatedAt: serverTimestamp(),
       });
+      return false;
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+    return false;
   }
 }
 

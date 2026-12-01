@@ -167,6 +167,33 @@
   "usedTrxIds": {},
   "paymentSecurityLogs": [
     {
+      "id": "sec-1796110890121-0da3115d",
+      "category": "suspicious",
+      "eventType": "ADMIN_LOGIN_FAILED",
+      "trxId": "",
+      "paymentMethod": "",
+      "receiverPhone": "01764088123",
+      "reason": "Failed admin sign-in attempt.",
+      "source": "orders_api",
+      "ip": "127.0.0.1",
+      "flagged": true,
+      "createdAt": "2026-12-01T07:41:30.122Z"
+    },
+    {
+      "id": "sec-1796110455336-e6a519c4",
+      "category": "suspicious",
+      "eventType": "ADMIN_LOGIN_FAILED",
+      "trxId": "",
+      "paymentMethod": "",
+      "receiverPhone": "01764088123",
+      "userEmail": "wrong@example.com",
+      "reason": "Failed admin sign-in attempt.",
+      "source": "orders_api",
+      "ip": "127.0.0.1",
+      "flagged": true,
+      "createdAt": "2026-12-01T07:34:15.337Z"
+    },
+    {
       "id": "sec-1796105057974-3736f71a",
       "category": "suspicious",
       "eventType": "ADMIN_LOGIN_FAILED",

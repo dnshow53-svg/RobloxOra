@@ -15,10 +15,12 @@ import {
   getCustomerSessionFromRequest,
   getPublicStoreView,
   hasValidImageMagicBytes,
+  hasWelcomeEmailBeenSent,
   hashCustomerPassword,
   isAdminRequest,
   isSafeImageUrl,
   isSafeRobloxGroupUrl,
+  markWelcomeEmailSent,
   normalizeMethodName,
   normalizePhoneNumber,
   normalizeSecurityDatabaseFields,
@@ -37,6 +39,7 @@ import {
   withPaymentLock,
 } from './_paymentSecurity.js';
 import { getPersistenceMode, readStoreFromKv, writeStoreToKv } from './_storePersistence.js';
+import { sendAccountCreatedWelcomeEmail } from './_welcomeEmail.js';
 
 const STORE_FILE = path.join('/tmp', 'robuxora-store.json');
 
@@ -140,6 +143,7 @@ const DEFAULT_STORE = {
   },
   verifiedPayments: [],
   usedTrxIds: {},
+  welcomeEmailSentEmails: {},
   paymentSecurityLogs: [],
   usedWebhookNonces: {},
 };
@@ -417,23 +421,6 @@ export default async function handler(req, res) {
       return;
     }
 
-    if (typeof body.firebaseIdToken === 'string' && body.firebaseIdToken.trim()) {
-      try {
-        const verifiedPayload = await verifyFirebaseAdminIdToken(body.firebaseIdToken.trim());
-        if (!verifiedPayload) {
-          res.status(401).json({ error: 'Invalid or unauthorized Firebase Admin token.' });
-          return;
-        }
-        resetRateLimit(rateBucket);
-        const token = createAdminToken(ADMIN_EMAIL);
-        res.status(200).json({ ok: true, email: ADMIN_EMAIL, token });
-        return;
-      } catch {
-        res.status(401).json({ error: 'Unable to verify Firebase Admin session.' });
-        return;
-      }
-    }
-
     const cleanEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const password = typeof body.password === 'string' ? body.password : '';
 
@@ -459,6 +446,30 @@ export default async function handler(req, res) {
 
   const adminAuthed = isAdminRequest(req);
   const customerSession = adminAuthed ? null : getCustomerSessionFromRequest(req);
+
+  // POST /api/admin/verify-cloud (requires active password-authenticated admin session)
+  if (parts[0] === 'admin' && parts[1] === 'verify-cloud' && parts.length === 2 && method === 'POST') {
+    if (!adminAuthed) {
+      res.status(401).json({ error: 'Admin password authentication required.' });
+      return;
+    }
+    const idToken = typeof body.firebaseIdToken === 'string' ? body.firebaseIdToken.trim() : '';
+    if (!idToken) {
+      res.status(400).json({ error: 'Missing Firebase token.' });
+      return;
+    }
+    try {
+      const verifiedPayload = await verifyFirebaseAdminIdToken(idToken);
+      if (!verifiedPayload) {
+        res.status(403).json({ error: 'Connected Google account is not the store owner.' });
+        return;
+      }
+      res.status(200).json({ ok: true, email: ADMIN_EMAIL });
+    } catch {
+      res.status(401).json({ error: 'Unable to verify Firebase cloud session.' });
+    }
+    return;
+  }
 
   // POST /api/uploads (Admin only + magic-byte validation)
   if (parts[0] === 'uploads' && parts.length === 1 && method === 'POST') {
@@ -552,8 +563,13 @@ export default async function handler(req, res) {
           res.status(400).json({ error: 'Invalid or unsafe package image URL.' });
           return;
         }
+        const defaultPkgImg = '/src/assets/images/pkg_starter_vault_1795779453204.jpg';
         const updated = {
           ...existing,
+          robux:
+            typeof body.robux === 'number' && Number.isFinite(body.robux) && body.robux >= 0
+              ? Math.min(1000000, Math.round(body.robux))
+              : existing.robux,
           title:
             typeof body.title === 'string' && body.title.trim()
               ? body.title.trim().slice(0, 80)
@@ -567,7 +583,10 @@ export default async function handler(req, res) {
             typeof body.deliveryNote === 'string' && body.deliveryNote.trim()
               ? body.deliveryNote.trim().slice(0, 80)
               : existing.deliveryNote,
-          image: typeof body.image === 'string' ? body.image.trim() : existing.image,
+          image:
+            typeof body.image === 'string'
+              ? body.image.trim() || existing.image || defaultPkgImg
+              : existing.image || defaultPkgImg,
           ...(typeof body.category === 'string' && body.category.trim()
             ? { category: body.category.trim().slice(0, 48) }
             : {}),
@@ -1669,6 +1688,7 @@ export default async function handler(req, res) {
         return;
       }
       const idToken = typeof body.firebaseIdToken === 'string' ? body.firebaseIdToken.trim() : '';
+      const isReturningUserHint = Boolean(body.isReturningUser);
       if (!idToken) {
         res.status(400).json({ error: 'Missing Google authentication token.' });
         return;
@@ -1686,6 +1706,10 @@ export default async function handler(req, res) {
         return;
       }
       let targetUser = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
+      const hadExistingUser = Boolean(targetUser);
+      const alreadySentWelcome = hasWelcomeEmailBeenSent(store, cleanEmail);
+      const shouldSendWelcome =
+        !hadExistingUser && !alreadySentWelcome && !isReturningUserHint;
       const googleAvatar = sanitizeAvatarValue(
         typeof payload.picture === 'string' ? payload.picture : ''
       );
@@ -1700,19 +1724,33 @@ export default async function handler(req, res) {
           phone: '',
           password: hashCustomerPassword(crypto.randomBytes(24).toString('hex')),
           avatar: googleAvatar,
+          welcomeEmailSent: true,
           updatedAtMs: Date.now(),
           createdAt: new Date().toISOString(),
         };
+        markWelcomeEmailSent(store, cleanEmail);
         store.users = [...store.users, targetUser];
         await writeStoreAsync(store);
-      } else if (!targetUser.avatar && googleAvatar) {
+      } else if ((!targetUser.avatar && googleAvatar) || !targetUser.welcomeEmailSent) {
         targetUser = {
           ...targetUser,
-          avatar: googleAvatar,
+          ...(googleAvatar && !targetUser.avatar ? { avatar: googleAvatar } : {}),
+          welcomeEmailSent: true,
           updatedAtMs: Math.max(targetUser.updatedAtMs || 0, Date.now()),
         };
+        markWelcomeEmailSent(store, cleanEmail);
         store.users = store.users.map((u) => (u.id === targetUser.id ? targetUser : u));
         await writeStoreAsync(store);
+      }
+      if (shouldSendWelcome) {
+        const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+        const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'robuxora.vercel.app').split(',')[0].trim();
+        await sendAccountCreatedWelcomeEmail({
+          email: cleanEmail,
+          name: targetUser.name,
+          signupMethod: 'google',
+          originUrl: `${proto}://${host}`,
+        }).catch(() => {});
       }
       resetRateLimit(`user-google:${clientIp}`);
       const token = createCustomerToken(targetUser);
@@ -1765,6 +1803,7 @@ export default async function handler(req, res) {
         typeof body.updatedAtMs === 'number' && Number.isFinite(body.updatedAtMs)
           ? body.updatedAtMs
           : Date.now();
+      const shouldSendWelcome = !hasWelcomeEmailBeenSent(store, cleanEmail);
       const created = {
         id: String(body.id || `usr-${Date.now()}`).slice(0, 128),
         name: cleanName,
@@ -1772,13 +1811,25 @@ export default async function handler(req, res) {
         phone: cleanPhone,
         password: hashCustomerPassword(password),
         avatar: cleanAvatar,
+        welcomeEmailSent: true,
         verificationTimer: cleanTimer,
         verifiedRobloxTimers: cleanTimersMap,
         updatedAtMs: incomingTs,
         createdAt: String(body.createdAt || new Date().toISOString()),
       };
+      markWelcomeEmailSent(store, cleanEmail);
       store.users = [...store.users, created];
       await writeStoreAsync(store);
+      if (shouldSendWelcome) {
+        const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+        const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'robuxora.vercel.app').split(',')[0].trim();
+        await sendAccountCreatedWelcomeEmail({
+          email: cleanEmail,
+          name: created.name,
+          signupMethod: 'email',
+          originUrl: `${proto}://${host}`,
+        }).catch(() => {});
+      }
       const token = createCustomerToken(created);
       res.status(201).json({ ...sanitizeUserForClient(created), token });
       return;

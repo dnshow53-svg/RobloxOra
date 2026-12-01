@@ -233,6 +233,9 @@
         "availableRobux": {
           "type": "number"
         },
+        "restockTimestamp": {
+          "type": "number"
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"

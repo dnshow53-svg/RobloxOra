@@ -194,11 +194,15 @@ export function ProfileModal({
 
       setAvatarLoadFailed(false);
       setAvatar(finalUrl);
-      onSaveProfile({
+      const saveRes = await onSaveProfile({
         ...user,
         avatar: finalUrl,
       });
-      setSavedNotice('Profile picture updated!');
+      if (saveRes && saveRes.ok === false) {
+        setAvatarError(saveRes.error || 'Could not save profile picture to your account.');
+      } else {
+        setSavedNotice('Profile picture updated!');
+      }
     } catch {
       setAvatarError('Unable to process that image. Please try another photo.');
     } finally {
@@ -206,15 +210,20 @@ export function ProfileModal({
     }
   };
 
-  const handleRemoveAvatar = () => {
+  const handleRemoveAvatar = async () => {
     if (!user) return;
     setAvatar('');
     setAvatarError(null);
-    onSaveProfile({
+    setSavedNotice(null);
+    const saveRes = await onSaveProfile({
       ...user,
       avatar: '',
     });
-    setSavedNotice('Profile picture removed.');
+    if (saveRes && saveRes.ok === false) {
+      setAvatarError(saveRes.error || 'Could not remove profile picture.');
+    } else {
+      setSavedNotice('Profile picture removed.');
+    }
   };
 
   const handleSubmit = async (e: FormEvent) => {
