@@ -58,6 +58,7 @@ interface AdminDashboardProps {
   isCloudConnected: boolean;
   connectedCloudEmail: string | null;
   isSyncingCloud: boolean;
+  persistenceMode?: 'redis' | 'ephemeral-tmp' | 'local-disk' | null;
   onConnectCloud: (forceSelect?: boolean) => void;
   onSyncCloudNow: () => void;
   onSignOut: () => void;
@@ -97,21 +98,37 @@ async function compressImageToDataUrl(file: File): Promise<string> {
       el.src = objectUrl;
     });
 
-    const maxDim = 1000;
-    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
-    const width = Math.max(1, Math.round((img.width || maxDim) * scale));
-    const height = Math.max(1, Math.round((img.height || maxDim) * scale));
+    const renderWith = (maxDim: number, mime: 'image/jpeg' | 'image/png', quality: number): string => {
+      const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+      const width = Math.max(1, Math.round((img.width || maxDim) * scale));
+      const height = Math.max(1, Math.round((img.height || maxDim) * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Canvas unavailable');
+      }
+      if (mime === 'image/jpeg') {
+        ctx.fillStyle = '#0B090D';
+        ctx.fillRect(0, 0, width, height);
+      }
+      ctx.drawImage(img, 0, 0, width, height);
+      return canvas.toDataURL(mime, quality);
+    };
 
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('Canvas unavailable');
+    const preferredMime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+    let result = renderWith(720, preferredMime, 0.82);
+    if (result.length > 260000) {
+      result = renderWith(720, 'image/jpeg', 0.72);
     }
-    ctx.drawImage(img, 0, 0, width, height);
-    const mime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
-    return canvas.toDataURL(mime, 0.85);
+    if (result.length > 260000) {
+      result = renderWith(600, 'image/jpeg', 0.6);
+    }
+    if (result.length > 260000) {
+      result = renderWith(480, 'image/jpeg', 0.5);
+    }
+    return result;
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
@@ -196,6 +213,7 @@ export function AdminDashboard({
   isCloudConnected,
   connectedCloudEmail,
   isSyncingCloud,
+  persistenceMode = null,
   onConnectCloud,
   onSyncCloudNow,
   onSignOut,
@@ -1056,16 +1074,23 @@ export function AdminDashboard({
                 />
                 <div>
                   {isCloudConnected ? (
-                    <p className="font-medium text-emerald-300">
-                      Cloud Database Connected (Firestore) — Items &amp; Orders save permanently
-                    </p>
+                    <div className="space-y-0.5">
+                      <p className="font-medium text-emerald-300">
+                        Cloud Database Connected (Firestore) — Robux Stock, Packages, Orders &amp; Google Sign-In sync live across Mobile, Laptop &amp; TV
+                      </p>
+                      {persistenceMode === 'ephemeral-tmp' && (
+                        <p className="text-[11px] text-zinc-400">
+                          Tip: Add <code className="text-zinc-200">UPSTASH_REDIS_REST_URL</code> &amp; <code className="text-zinc-200">UPSTASH_REDIS_REST_TOKEN</code> in Vercel to also sync Email/Password accounts across containers.
+                        </p>
+                      )}
+                    </div>
                   ) : connectedCloudEmail ? (
                     <p className="font-medium text-amber-300">
-                      Signed into Google as {connectedCloudEmail}. Switch to the store owner Google account to enable permanent Cloud saving.
+                      Signed into Google as {connectedCloudEmail}. Switch to the store owner Google account to sync changes across Mobile, Laptop &amp; TV.
                     </p>
                   ) : (
                     <p className="font-medium text-zinc-300">
-                      Connect Cloud Database once so added Robux items, prices &amp; orders save permanently across days and shared links.
+                      Click Connect Cloud Database so Robux Stock updates, Packages &amp; customer Orders sync across every Mobile, Laptop &amp; TV.
                     </p>
                   )}
                 </div>

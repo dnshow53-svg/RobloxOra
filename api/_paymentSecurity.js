@@ -341,7 +341,7 @@ async function getFirebasePublicCerts() {
   return certs;
 }
 
-export async function verifyFirebaseAdminIdToken(idToken) {
+export async function verifyFirebaseGoogleIdToken(idToken) {
   if (typeof idToken !== 'string') return null;
   const parts = idToken.split('.');
   if (parts.length !== 3) return null;
@@ -355,7 +355,6 @@ export async function verifyFirebaseAdminIdToken(idToken) {
     return null;
   }
   if (!header || header.alg !== 'RS256' || !header.kid) return null;
-
   const certs = await getFirebasePublicCerts();
   const certPem = certs?.[header.kid];
   if (!certPem) return null;
@@ -376,8 +375,18 @@ export async function verifyFirebaseAdminIdToken(idToken) {
     payload.iat > nowSec + 300 ||
     !payload.sub ||
     payload.email_verified !== true ||
-    String(payload.email || '').toLowerCase() !== ADMIN_EMAIL.toLowerCase()
+    typeof payload.email !== 'string' ||
+    !payload.email.trim()
   ) {
+    return null;
+  }
+  return payload;
+}
+
+export async function verifyFirebaseAdminIdToken(idToken) {
+  const payload = await verifyFirebaseGoogleIdToken(idToken);
+  if (!payload) return null;
+  if (!verifyAdminEmail(String(payload.email || ''))) {
     return null;
   }
   return payload;

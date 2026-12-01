@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import type { Request, Response } from 'express';
 import fs from 'node:fs';
@@ -34,6 +35,7 @@ import {
   verifyAndProcessCustomerPayment,
   verifyCustomerPassword,
   verifyFirebaseAdminIdToken,
+  verifyFirebaseGoogleIdToken,
   verifyWebhookRequest,
   withPaymentLock,
 } from './api/_paymentSecurity.js';
@@ -52,6 +54,8 @@ interface StorePackage {
   priceBdt: number;
   deliveryNote: string;
   image: string;
+  category?: string;
+  originalPriceBdt?: number;
 }
 
 type OrderStatus = 'Waiting' | 'Pending' | 'Approved' | 'Completed' | 'Cancelled';
@@ -176,7 +180,8 @@ const DEFAULT_STORE: StoreDatabase = {
       tierLabel: 'Starter Vault',
       priceBdt: 590,
       deliveryNote: 'Group Payout',
-      image: '',
+      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+      category: 'Robux',
     },
     {
       id: 'pkg-800',
@@ -185,7 +190,8 @@ const DEFAULT_STORE: StoreDatabase = {
       tierLabel: 'Standard Stack',
       priceBdt: 1180,
       deliveryNote: 'Most Selected',
-      image: '',
+      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+      category: 'Robux',
     },
     {
       id: 'pkg-1700',
@@ -194,7 +200,8 @@ const DEFAULT_STORE: StoreDatabase = {
       tierLabel: 'Titanium Vault',
       priceBdt: 2350,
       deliveryNote: 'Best Value',
-      image: '',
+      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+      category: 'Robux',
     },
   ],
   orders: [],
@@ -205,6 +212,7 @@ const DEFAULT_STORE: StoreDatabase = {
     groupUrl:
       'https://www.roblox.com/communities/401717676/Velvet-Visions-Studio#!/about',
     availableRobux: 25400,
+    updatedAtMs: 0,
   },
   verifiedPayments: [],
   usedTrxIds: {},
@@ -575,11 +583,14 @@ export async function startServer() {
     store = ensureStoreFile();
     const adminAuthed = isAdminRequest(req);
     const customerSession = adminAuthed ? null : getCustomerSessionFromRequest(req);
+    const view = getPublicStoreView(store, {
+      isAdmin: adminAuthed,
+      customerEmail: customerSession?.email || '',
+    });
     res.json(
-      getPublicStoreView(store, {
-        isAdmin: adminAuthed,
-        customerEmail: customerSession?.email || '',
-      })
+      adminAuthed
+        ? { ...view, persistenceMode: 'local-disk' }
+        : view
     );
   });
 
@@ -640,6 +651,14 @@ export async function startServer() {
     }
     const updated: StorePackage & { category?: string; originalPriceBdt?: number } = {
       ...existing,
+      title:
+        typeof body.title === 'string' && body.title.trim()
+          ? body.title.trim().slice(0, 80)
+          : existing.title,
+      tierLabel:
+        typeof body.tierLabel === 'string' && body.tierLabel.trim()
+          ? body.tierLabel.trim().slice(0, 80)
+          : existing.tierLabel,
       priceBdt: Number(body.priceBdt) > 0 ? Number(body.priceBdt) : existing.priceBdt,
       deliveryNote:
         typeof body.deliveryNote === 'string' && body.deliveryNote.trim()
@@ -1832,6 +1851,76 @@ export async function startServer() {
     resetRateLimit(rateBucket);
     const token = createCustomerToken(found);
     res.json({ ok: true, user: sanitizeUserForClient(found), token });
+  });
+
+  // Customer Google Sign-In
+  app.post('/api/users/google', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const rate = checkRateLimit(`user-google:${clientIp}`, 15, 15 * 60 * 1000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Too many sign-in requests. Please wait ${rate.retryAfterSec} seconds.`,
+      });
+      return;
+    }
+
+    store = ensureStoreFile();
+    const body = req.body as { firebaseIdToken?: unknown };
+    const idToken = typeof body.firebaseIdToken === 'string' ? body.firebaseIdToken.trim() : '';
+    if (!idToken) {
+      res.status(400).json({ error: 'Missing Google authentication token.' });
+      return;
+    }
+
+    const payload = await verifyFirebaseGoogleIdToken(idToken).catch(() => null);
+    if (!payload || !payload.email) {
+      res.status(401).json({ error: 'Invalid or expired Google Sign-In session.' });
+      return;
+    }
+
+    const cleanEmail = String(payload.email).trim().toLowerCase();
+    if (verifyAdminEmail(cleanEmail)) {
+      res.status(403).json({
+        error: 'This is the Store Owner Admin account. Please use "Admin Sign In" at the bottom.',
+      });
+      return;
+    }
+
+    let targetUser = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
+    const googleAvatar = sanitizeAvatarValue(
+      typeof payload.picture === 'string' ? payload.picture : ''
+    );
+    const googleName = String(payload.name || cleanEmail.split('@')[0] || 'Customer')
+      .trim()
+      .slice(0, 120);
+
+    if (!targetUser) {
+      targetUser = {
+        id: `usr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        name: googleName || 'Customer',
+        email: cleanEmail,
+        phone: '',
+        password: hashCustomerPassword(crypto.randomBytes(24).toString('hex')),
+        avatar: googleAvatar,
+        updatedAtMs: Date.now(),
+        createdAt: new Date().toISOString(),
+      };
+      store.users = [...store.users, targetUser];
+      writeStoreFile(store);
+    } else if (!targetUser.avatar && googleAvatar) {
+      targetUser = {
+        ...targetUser,
+        avatar: googleAvatar,
+        updatedAtMs: Math.max(targetUser.updatedAtMs || 0, Date.now()),
+      };
+      store.users = store.users.map((u) => (u.id === targetUser!.id ? targetUser! : u));
+      writeStoreFile(store);
+    }
+
+    resetRateLimit(`user-google:${clientIp}`);
+    const token = createCustomerToken(targetUser);
+    res.json({ ok: true, user: sanitizeUserForClient(targetUser), token });
   });
 
   // Customer Sign Up (rejects reserved Admin email & duplicate emails, hashes password)

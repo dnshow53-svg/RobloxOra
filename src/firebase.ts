@@ -13,6 +13,7 @@ import {
   doc,
   getDoc,
   getDocFromServer,
+  getDocsFromServer,
   getFirestore,
   onSnapshot,
   query,
@@ -126,7 +127,23 @@ export interface PersistedOrder {
   createdAtMs: number;
 }
 
+export interface PublicFeedItem {
+  id: string;
+  orderNumber: string;
+  packageTitle: string;
+  priceBdt: number;
+  status: 'Pending' | 'Approved' | 'Completed';
+  createdAtIso: string;
+}
+
 export async function signInWithGoogleAccount(): Promise<User> {
+  const credential = await signInWithPopup(auth, googleProvider);
+  await ensureUserProfile(credential.user);
+  return credential.user;
+}
+
+export async function signInCustomerWithGoogle(): Promise<User> {
+  googleProvider.setCustomParameters({ prompt: 'select_account' });
   const credential = await signInWithPopup(auth, googleProvider);
   await ensureUserProfile(credential.user);
   return credential.user;
@@ -374,6 +391,12 @@ export function subscribeStorePackages(
               typeof d.image === 'string' && d.image.trim()
                 ? d.image.trim()
                 : '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+            ...(typeof d.category === 'string' && d.category.trim()
+              ? { category: d.category.trim() }
+              : {}),
+            ...(typeof d.originalPriceBdt === 'number' && d.originalPriceBdt > 0
+              ? { originalPriceBdt: Number(d.originalPriceBdt) }
+              : {}),
           };
         })
         .filter((p) => p.robux > 0 && p.priceBdt > 0)
@@ -392,17 +415,55 @@ export function subscribeStorePackages(
   );
 }
 
+export async function fetchStorePackagesFromServer(): Promise<RobuxPackage[]> {
+  const path = 'packages';
+  try {
+    const q = query(collection(db, path), where('robux', '>', 0));
+    const snapshot = await getDocsFromServer(q);
+    return snapshot.docs
+      .map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          id: String(d.id || docSnap.id),
+          robux: Number(d.robux || 0),
+          title: String(d.title || ''),
+          tierLabel: String(d.tierLabel || 'Custom Bundle'),
+          priceBdt: Number(d.priceBdt || 0),
+          deliveryNote: String(d.deliveryNote || 'Group Payout'),
+          image:
+            typeof d.image === 'string' && d.image.trim()
+              ? d.image.trim()
+              : '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+          ...(typeof d.category === 'string' && d.category.trim()
+            ? { category: d.category.trim() }
+            : {}),
+          ...(typeof d.originalPriceBdt === 'number' && d.originalPriceBdt > 0
+            ? { originalPriceBdt: Number(d.originalPriceBdt) }
+            : {}),
+        };
+      })
+      .filter((p) => p.robux > 0 && p.priceBdt > 0)
+      .sort((a, b) => a.robux - b.robux);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
 export async function upsertStorePackage(pkg: RobuxPackage): Promise<void> {
   const safeId = sanitizeDocId(pkg.id);
   const path = `packages/${safeId}`;
   const ref = doc(db, 'packages', safeId);
 
-  const cleanImage =
+  const rawImage =
     typeof pkg.image === 'string' && pkg.image.trim()
       ? pkg.image.trim()
       : '/src/assets/images/pkg_starter_vault_1795779453204.jpg';
+  const cleanImage =
+    rawImage.length <= 345000
+      ? rawImage
+      : '/src/assets/images/pkg_starter_vault_1795779453204.jpg';
 
-  const payload = {
+  const payload: Record<string, unknown> = {
     robux: Math.max(1, Math.min(10000000, Number(pkg.robux) || 1)),
     title: String(pkg.title || `${pkg.robux} Robux`).trim().slice(0, 80),
     tierLabel: String(pkg.tierLabel || 'Custom Bundle').trim().slice(0, 80),
@@ -411,6 +472,17 @@ export async function upsertStorePackage(pkg: RobuxPackage): Promise<void> {
     image: cleanImage,
     updatedAt: serverTimestamp(),
   };
+
+  if (typeof pkg.category === 'string' && pkg.category.trim()) {
+    payload.category = pkg.category.trim().slice(0, 80);
+  }
+  if (
+    typeof pkg.originalPriceBdt === 'number' &&
+    Number.isFinite(pkg.originalPriceBdt) &&
+    pkg.originalPriceBdt > 0
+  ) {
+    payload.originalPriceBdt = Math.min(10000000, Math.round(pkg.originalPriceBdt));
+  }
 
   try {
     const snap = await getDoc(ref);
@@ -438,6 +510,35 @@ export async function removeStorePackage(packageId: string): Promise<void> {
   }
 }
 
+export async function fetchStoreSettingsFromServer(): Promise<GroupSettings | null> {
+  const path = 'storeSettings/group';
+  try {
+    const snap = await getDocFromServer(doc(db, 'storeSettings', 'group'));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    const groupId = Number(d.groupId);
+    const groupUrl = String(d.groupUrl || '').trim();
+    const availableRobux = Number(d.availableRobux);
+    const restockTimestamp = Number(d.restockTimestamp);
+    const updatedAtMs =
+      d.updatedAt && typeof d.updatedAt.toMillis === 'function'
+        ? d.updatedAt.toMillis()
+        : 1;
+    if (groupId > 0 && groupUrl) {
+      return {
+        groupId,
+        groupUrl,
+        availableRobux: !isNaN(availableRobux) && availableRobux >= 0 ? availableRobux : 25400,
+        restockTimestamp: !isNaN(restockTimestamp) && restockTimestamp > 0 ? restockTimestamp : undefined,
+        updatedAtMs,
+      };
+    }
+    return null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
 export function subscribeStoreSettings(
   onData: (settings: GroupSettings | null) => void,
   onError?: (error: Error) => void
@@ -460,7 +561,9 @@ export function subscribeStoreSettings(
       const updatedAtMs =
         d.updatedAt && typeof d.updatedAt.toMillis === 'function'
           ? d.updatedAt.toMillis()
-          : 0;
+          : snapshot.metadata.hasPendingWrites
+          ? Date.now()
+          : 1;
       if (groupId > 0 && groupUrl) {
         onData({
           groupId,
@@ -514,6 +617,64 @@ export async function saveStoreGroupSettings(
   }
 }
 
+function mapStoreOrderDoc(docSnap: { id: string; data: () => Record<string, unknown> }): OrderRecord {
+  const d = docSnap.data();
+  return {
+    id: String(d.id || docSnap.id),
+    orderNumber: String(d.orderNumber || 'BM-0000'),
+    userEmail: String(d.userEmail || ''),
+    userName: String(d.userName || 'Customer'),
+    userPhone: String(d.userPhone || ''),
+    robloxUsername: String(d.robloxUsername || 'Verified Member'),
+    robloxUserId:
+      typeof d.robloxUserId === 'number' && d.robloxUserId > 0
+        ? d.robloxUserId
+        : null,
+    packageId: String(d.packageId || ''),
+    packageTitle: String(d.packageTitle || ''),
+    robuxAmount: Number(d.robuxAmount || 0),
+    priceBdt: Number(d.priceBdt || 0),
+    paymentMethod: String(d.paymentMethod || 'Nagad'),
+    transactionId:
+      typeof d.transactionId === 'string' && d.transactionId
+        ? d.transactionId
+        : undefined,
+    senderPhone:
+      typeof d.senderPhone === 'string' && d.senderPhone
+        ? d.senderPhone
+        : undefined,
+    paymentVerified: Boolean(d.paymentVerified),
+    paymentFlag:
+      typeof d.paymentFlag === 'string' && d.paymentFlag
+        ? d.paymentFlag
+        : undefined,
+    paymentFlagReason:
+      typeof d.paymentFlagReason === 'string' && d.paymentFlagReason
+        ? d.paymentFlagReason
+        : undefined,
+    confirmedAt:
+      typeof d.confirmedAt === 'string' && d.confirmedAt
+        ? d.confirmedAt
+        : undefined,
+    status: normalizeOrderStatus(d.status as string | undefined),
+    verifiedAtMs: Number(d.verifiedAtMs || 0) || undefined,
+    unlockAtMs: Number(d.unlockAtMs || 0) || undefined,
+    createdAt: String(d.createdAtIso || new Date().toISOString()),
+  };
+}
+
+export async function fetchStoreOrdersFromServer(): Promise<OrderRecord[]> {
+  const path = 'storeOrders';
+  try {
+    const snapshot = await getDocsFromServer(collection(db, path));
+    return snapshot.docs
+      .map((docSnap) => mapStoreOrderDoc(docSnap))
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
 export function subscribeStoreOrders(
   onData: (orders: OrderRecord[]) => void,
   onError?: (error: Error) => void
@@ -525,51 +686,7 @@ export function subscribeStoreOrders(
     col,
     (snapshot) => {
       const items: OrderRecord[] = snapshot.docs
-        .map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            id: String(d.id || docSnap.id),
-            orderNumber: String(d.orderNumber || 'BM-0000'),
-            userEmail: String(d.userEmail || ''),
-            userName: String(d.userName || 'Customer'),
-            userPhone: String(d.userPhone || ''),
-            robloxUsername: String(d.robloxUsername || 'Verified Member'),
-            robloxUserId:
-              typeof d.robloxUserId === 'number' && d.robloxUserId > 0
-                ? d.robloxUserId
-                : null,
-            packageId: String(d.packageId || ''),
-            packageTitle: String(d.packageTitle || ''),
-            robuxAmount: Number(d.robuxAmount || 0),
-            priceBdt: Number(d.priceBdt || 0),
-            paymentMethod: String(d.paymentMethod || 'Nagad'),
-            transactionId:
-              typeof d.transactionId === 'string' && d.transactionId
-                ? d.transactionId
-                : undefined,
-            senderPhone:
-              typeof d.senderPhone === 'string' && d.senderPhone
-                ? d.senderPhone
-                : undefined,
-            paymentVerified: Boolean(d.paymentVerified),
-            paymentFlag:
-              typeof d.paymentFlag === 'string' && d.paymentFlag
-                ? d.paymentFlag
-                : undefined,
-            paymentFlagReason:
-              typeof d.paymentFlagReason === 'string' && d.paymentFlagReason
-                ? d.paymentFlagReason
-                : undefined,
-            confirmedAt:
-              typeof d.confirmedAt === 'string' && d.confirmedAt
-                ? d.confirmedAt
-                : undefined,
-            status: normalizeOrderStatus(d.status),
-            verifiedAtMs: Number(d.verifiedAtMs || 0) || undefined,
-            unlockAtMs: Number(d.unlockAtMs || 0) || undefined,
-            createdAt: String(d.createdAtIso || new Date().toISOString()),
-          };
-        })
+        .map((docSnap) => mapStoreOrderDoc(docSnap))
         .sort(
           (a, b) =>
             new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
@@ -588,7 +705,162 @@ export function subscribeStoreOrders(
   );
 }
 
-export async function upsertStoreOrder(order: OrderRecord): Promise<void> {
+export function subscribeCustomerStoreOrders(
+  userEmail: string,
+  onData: (orders: OrderRecord[]) => void,
+  onError?: (error: Error) => void
+) {
+  const cleanEmail = userEmail.trim().toLowerCase();
+  if (!cleanEmail) {
+    return () => {};
+  }
+  const path = 'storeOrders';
+  const q = query(collection(db, path), where('userEmail', '==', cleanEmail));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: OrderRecord[] = snapshot.docs
+        .map((docSnap) => mapStoreOrderDoc(docSnap))
+        .sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export function subscribePublicFeed(
+  onData: (items: PublicFeedItem[]) => void,
+  onError?: (error: Error) => void
+) {
+  const path = 'publicFeed';
+  const q = query(collection(db, path), where('priceBdt', '>', 0));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: PublicFeedItem[] = snapshot.docs
+        .map((docSnap) => {
+          const d = docSnap.data();
+          const rawStatus = String(d.status || 'Pending');
+          const status: PublicFeedItem['status'] =
+            rawStatus === 'Approved' || rawStatus === 'Completed'
+              ? rawStatus
+              : 'Pending';
+          return {
+            id: String(d.id || docSnap.id),
+            orderNumber: String(d.orderNumber || 'BM-0000'),
+            packageTitle: String(d.packageTitle || 'Robux'),
+            priceBdt: Number(d.priceBdt || 0),
+            status,
+            createdAtIso: String(d.createdAtIso || new Date().toISOString()),
+          };
+        })
+        .filter((item) => item.priceBdt > 0)
+        .sort(
+          (a, b) =>
+            new Date(b.createdAtIso).getTime() - new Date(a.createdAtIso).getTime()
+        )
+        .slice(0, 8);
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export async function upsertPublicFeedItem(order: OrderRecord): Promise<void> {
+  if (
+    order.status !== 'Pending' &&
+    order.status !== 'Approved' &&
+    order.status !== 'Completed'
+  ) {
+    return;
+  }
+  const priceNum = Math.round(Number(order.priceBdt) || 0);
+  if (priceNum <= 0) return;
+
+  const safeId = sanitizeDocId(order.id);
+  const path = `publicFeed/${safeId}`;
+  const ref = doc(db, 'publicFeed', safeId);
+
+  const safeOrderNum =
+    String(order.orderNumber || 'BM-0000')
+      .toUpperCase()
+      .replace(/[^A-Z0-9\-]/g, '')
+      .slice(0, 32) || 'BM-0000';
+  const createdAtIso = String(order.createdAt || new Date().toISOString()).slice(0, 64);
+
+  const updateFields = {
+    orderNumber: safeOrderNum.length >= 4 ? safeOrderNum : 'BM-0000',
+    packageTitle: (String(order.packageTitle || 'Robux').trim() || 'Robux').slice(0, 80),
+    priceBdt: Math.min(10000000, priceNum),
+    status: order.status,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        id: safeId,
+        ...updateFields,
+        createdAtIso: createdAtIso.length >= 10 ? createdAtIso : new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, updateFields);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function removePublicFeedItem(feedId: string): Promise<void> {
+  const safeId = sanitizeDocId(feedId);
+  const path = `publicFeed/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'publicFeed', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function upsertStoreOrder(
+  order: OrderRecord,
+  options?: { isAdminMode?: boolean; mode?: 'create' | 'update' }
+): Promise<void> {
+  const isAdminMode = options?.isAdminMode ?? true;
+  if (!isAdminMode) {
+    if (
+      (order.status !== 'Waiting' &&
+        order.status !== 'Pending' &&
+        order.status !== 'Cancelled') ||
+      Boolean(order.paymentVerified) ||
+      Boolean(order.paymentFlag)
+    ) {
+      return;
+    }
+  }
+
   const safeId = sanitizeDocId(order.id);
   const path = `storeOrders/${safeId}`;
   const ref = doc(db, 'storeOrders', safeId);
@@ -599,23 +871,7 @@ export async function upsertStoreOrder(order: OrderRecord): Promise<void> {
       .replace(/[^A-Z0-9\-]/g, '')
       .slice(0, 32) || 'BM-0000';
 
-  const mutableFields = {
-    orderNumber: safeOrderNum.length >= 4 ? safeOrderNum : 'BM-0000',
-    userEmail: String(order.userEmail || 'customer@gmail.com')
-      .trim()
-      .slice(0, 160),
-    userName: (String(order.userName || 'Customer').trim() || 'Customer').slice(
-      0,
-      120
-    ),
-    userPhone: String(order.userPhone || '').trim().slice(0, 40),
-    robloxUsername: String(order.robloxUsername || 'Verified Member')
-      .trim()
-      .slice(0, 40),
-    robloxUserId:
-      typeof order.robloxUserId === 'number' && order.robloxUserId >= 0
-        ? order.robloxUserId
-        : 0,
+  const customerMutableFields = {
     packageId: String(order.packageId || '').slice(0, 128),
     packageTitle: (
       String(order.packageTitle || 'Robux').trim() || 'Robux'
@@ -630,28 +886,68 @@ export async function upsertStoreOrder(order: OrderRecord): Promise<void> {
       .toUpperCase()
       .slice(0, 32),
     senderPhone: String(order.senderPhone || '').trim().slice(0, 24),
-    paymentVerified: Boolean(order.paymentVerified),
-    paymentFlag: String(order.paymentFlag || '').trim().slice(0, 64),
-    paymentFlagReason: String(order.paymentFlagReason || '').trim().slice(0, 300),
-    confirmedAt: String(order.confirmedAt || '').trim().slice(0, 64),
     status: order.status,
-    verifiedAtMs: Math.max(0, Number(order.verifiedAtMs) || 0),
-    unlockAtMs: Math.max(0, Number(order.unlockAtMs) || 0),
     updatedAt: serverTimestamp(),
   };
 
+  const mutableFields = {
+    ...customerMutableFields,
+    orderNumber: safeOrderNum.length >= 4 ? safeOrderNum : 'BM-0000',
+    userEmail: String(order.userEmail || 'customer@gmail.com')
+      .trim()
+      .toLowerCase()
+      .slice(0, 160),
+    userName: (String(order.userName || 'Customer').trim() || 'Customer').slice(
+      0,
+      120
+    ),
+    userPhone: String(order.userPhone || '').trim().slice(0, 40),
+    robloxUsername: String(order.robloxUsername || 'Verified Member')
+      .trim()
+      .slice(0, 40),
+    robloxUserId:
+      typeof order.robloxUserId === 'number' && order.robloxUserId >= 0
+        ? order.robloxUserId
+        : 0,
+    paymentVerified: isAdminMode ? Boolean(order.paymentVerified) : false,
+    paymentFlag: isAdminMode ? String(order.paymentFlag || '').trim().slice(0, 64) : '',
+    paymentFlagReason: isAdminMode
+      ? String(order.paymentFlagReason || '').trim().slice(0, 300)
+      : '',
+    confirmedAt: String(order.confirmedAt || '').trim().slice(0, 64),
+    verifiedAtMs: Math.max(0, Number(order.verifiedAtMs) || 0),
+    unlockAtMs: Math.max(0, Number(order.unlockAtMs) || 0),
+  };
+
+  const createPayload = {
+    id: safeId,
+    ...mutableFields,
+    createdAtIso: String(order.createdAt || new Date().toISOString()).slice(0, 64),
+    createdAt: serverTimestamp(),
+  };
+
   try {
+    if (!isAdminMode) {
+      if (options?.mode === 'create') {
+        await setDoc(ref, createPayload);
+      } else {
+        try {
+          await updateDoc(ref, customerMutableFields);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('No document to update') || msg.includes('not-found')) {
+            await setDoc(ref, createPayload);
+          } else {
+            throw err;
+          }
+        }
+      }
+      return;
+    }
+
     const snap = await getDoc(ref);
     if (!snap.exists()) {
-      await setDoc(ref, {
-        id: safeId,
-        ...mutableFields,
-        createdAtIso: String(order.createdAt || new Date().toISOString()).slice(
-          0,
-          64
-        ),
-        createdAt: serverTimestamp(),
-      });
+      await setDoc(ref, createPayload);
     } else {
       await updateDoc(ref, mutableFields);
     }
@@ -670,50 +966,74 @@ export async function removeStoreOrder(orderId: string): Promise<void> {
   }
 }
 
-export async function reserveUniqueTrxIdInFirestore(params: {
-  trxId: string;
-  method: 'Nagad' | 'Rocket' | 'bKash';
-  orderId: string;
-  orderNumber: string;
-  userEmail: string;
-  amountBdt: number;
-  status: 'reserved_pending' | 'verified_approved' | 'flagged_mismatch';
-  usedAt?: string;
-}): Promise<void> {
+export async function reserveUniqueTrxIdInFirestore(
+  params: {
+    trxId: string;
+    method: 'Nagad' | 'Rocket' | 'bKash';
+    orderId: string;
+    orderNumber: string;
+    userEmail: string;
+    amountBdt: number;
+    status: 'reserved_pending' | 'verified_approved' | 'flagged_mismatch';
+    usedAt?: string;
+  },
+  isAdminMode = true
+): Promise<void> {
   const cleanTrx = params.trxId.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 32);
   if (cleanTrx.length < 6) return;
   const path = `usedTrxIds/${cleanTrx}`;
   const ref = doc(db, 'usedTrxIds', cleanTrx);
 
+  const usedAt = (params.usedAt || new Date().toISOString()).slice(0, 64);
+  const safeUsedAt = usedAt.length >= 10 ? usedAt : new Date().toISOString();
+  const safeOrderNum =
+    params.orderNumber.toUpperCase().replace(/[^A-Z0-9\-]/g, '').slice(0, 32) || 'BM-0000';
+  const normalizedOrderNum = safeOrderNum.length >= 4 ? safeOrderNum : 'BM-0000';
+  const safeOrderId = sanitizeDocId(params.orderId);
+  const safeUserEmail = params.userEmail.trim().toLowerCase().slice(0, 160);
+  const safeAmount = Math.max(1, Math.min(10000000, Number(params.amountBdt) || 1));
+
   try {
+    if (!isAdminMode) {
+      await setDoc(ref, {
+        trxId: cleanTrx,
+        method: params.method,
+        orderId: safeOrderId,
+        orderNumber: normalizedOrderNum,
+        userEmail: safeUserEmail,
+        amountBdt: safeAmount,
+        status: 'reserved_pending',
+        usedAt: safeUsedAt,
+        createdAt: serverTimestamp(),
+      });
+      return;
+    }
+
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
-      const usedAt = (params.usedAt || new Date().toISOString()).slice(0, 64);
-      const safeOrderNum =
-        params.orderNumber.toUpperCase().replace(/[^A-Z0-9\-]/g, '').slice(0, 32) || 'BM-0000';
       if (!snap.exists()) {
         tx.set(ref, {
           trxId: cleanTrx,
           method: params.method,
-          orderId: sanitizeDocId(params.orderId),
-          orderNumber: safeOrderNum.length >= 4 ? safeOrderNum : 'BM-0000',
-          userEmail: params.userEmail.trim().slice(0, 160),
-          amountBdt: Math.max(1, Math.min(10000000, Number(params.amountBdt) || 1)),
+          orderId: safeOrderId,
+          orderNumber: normalizedOrderNum,
+          userEmail: safeUserEmail,
+          amountBdt: safeAmount,
           status: params.status,
-          usedAt: usedAt.length >= 10 ? usedAt : new Date().toISOString(),
+          usedAt: safeUsedAt,
           createdAt: serverTimestamp(),
         });
       } else {
         const existing = snap.data();
-        if (existing.orderId !== sanitizeDocId(params.orderId)) {
+        if (existing.orderId !== safeOrderId) {
           throw new Error(`Duplicate Transaction ID ${cleanTrx} already claimed by Order ${String(existing.orderNumber || '')}.`);
         }
         tx.update(ref, {
-          orderId: sanitizeDocId(params.orderId),
-          orderNumber: safeOrderNum.length >= 4 ? safeOrderNum : 'BM-0000',
-          amountBdt: Math.max(1, Math.min(10000000, Number(params.amountBdt) || 1)),
+          orderId: safeOrderId,
+          orderNumber: normalizedOrderNum,
+          amountBdt: safeAmount,
           status: params.status,
-          usedAt: usedAt.length >= 10 ? usedAt : new Date().toISOString(),
+          usedAt: safeUsedAt,
         });
       }
     });

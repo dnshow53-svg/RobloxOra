@@ -69,18 +69,26 @@ import {
   scanLocalVerifiedTimers,
 } from './utils/storage';
 import {
+  PublicFeedItem,
+  fetchStoreOrdersFromServer,
+  fetchStorePackagesFromServer,
+  fetchStoreSettingsFromServer,
   isFirebaseAdminConnected,
+  removePublicFeedItem,
   removeStoreOrder,
   removeStorePackage,
   reserveUniqueTrxIdInFirestore,
   saveStoreGroupSettings,
   signInAdminWithGoogle,
+  subscribeCustomerStoreOrders,
   subscribeFirebaseAuth,
   subscribePaymentSecurityLogs,
+  subscribePublicFeed,
   subscribeStoreOrders,
   subscribeStorePackages,
   subscribeStoreSettings,
   upsertPaymentSecurityLog,
+  upsertPublicFeedItem,
   upsertStoreOrder,
   upsertStorePackage,
 } from './firebase';
@@ -234,6 +242,10 @@ export default function App() {
 
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const [persistenceMode, setPersistenceMode] = useState<
+    'redis' | 'ephemeral-tmp' | 'local-disk' | null
+  >(null);
+  const [publicFeedItems, setPublicFeedItems] = useState<PublicFeedItem[]>([]);
   const [headerAvatarBroken, setHeaderAvatarBroken] = useState(false);
   const [currentView, setCurrentView] = useState<'store' | 'marketplace'>('store');
   const [isHelpMenuOpen, setIsHelpMenuOpen] = useState(false);
@@ -425,8 +437,13 @@ export default function App() {
   const groupSettingsRef = useRef(groupSettings);
   groupSettingsRef.current = groupSettings;
   const latestGroupSettingsTsRef = useRef<number>(groupSettings.updatedAtMs ?? 0);
+  const cloudSettingsReceivedRef = useRef(false);
   const isCloudConnectedRef = useRef(isCloudConnected);
   isCloudConnectedRef.current = isCloudConnected;
+  const firebaseUserRef = useRef<FirebaseUser | null>(null);
+  firebaseUserRef.current = firebaseUser;
+  const publicFeedItemsRef = useRef<PublicFeedItem[]>([]);
+  publicFeedItemsRef.current = publicFeedItems;
   const cloudPackagesCountRef = useRef(0);
   const inFlightPackageIdsRef = useRef<Set<string>>(new Set());
   const inFlightDeletedPackageIdsRef = useRef<Set<string>>(new Set());
@@ -767,8 +784,17 @@ export default function App() {
             // ignore
           }
         }
-        if (isCloudConnectedRef.current) {
-          await upsertStoreOrder(waitingOrder).catch(() => {});
+        const canWriteCloudOrder =
+          isCloudConnectedRef.current ||
+          Boolean(
+            firebaseUserRef.current?.emailVerified &&
+              firebaseUserRef.current.email?.toLowerCase() === userEmail.toLowerCase()
+          );
+        if (canWriteCloudOrder) {
+          await upsertStoreOrder(waitingOrder, {
+            isAdminMode: isCloudConnectedRef.current,
+            mode: existing ? 'update' : 'create',
+          }).catch(() => {});
         }
       } catch {
         // Offline fallback preserved in localStorage
@@ -814,6 +840,18 @@ export default function App() {
           body: JSON.stringify(updatedOrder),
         });
         if (postRes.ok) markOrderIdPushed(updatedOrder.id);
+      }
+      const canWriteCloudOrder =
+        isCloudConnectedRef.current ||
+        Boolean(
+          firebaseUserRef.current?.emailVerified &&
+            firebaseUserRef.current.email?.toLowerCase() === userEmail.toLowerCase()
+        );
+      if (canWriteCloudOrder) {
+        await upsertStoreOrder(updatedOrder, {
+          isAdminMode: isCloudConnectedRef.current,
+          mode: 'update',
+        }).catch(() => {});
       }
     } catch {
       // ignore offline
@@ -1069,7 +1107,12 @@ export default function App() {
         groupSettings?: GroupSettings;
         verifiedPayments?: VerifiedPaymentRecord[];
         paymentSecurityLogs?: PaymentSecurityLog[];
+        persistenceMode?: 'redis' | 'ephemeral-tmp' | 'local-disk';
       };
+
+      if (serverData.persistenceMode) {
+        setPersistenceMode(serverData.persistenceMode);
+      }
 
       if (Array.isArray(serverData.deletedOrderIds) && serverData.deletedOrderIds.length > 0) {
         markOrderIdsDeleted(serverData.deletedOrderIds);
@@ -1549,7 +1592,8 @@ export default function App() {
         serverData.groupSettings.groupUrl
       ) {
         const serverTs = serverData.groupSettings.updatedAtMs ?? 0;
-        if (serverTs >= latestGroupSettingsTsRef.current) {
+        const isStaleDefaultAfterCloud = cloudSettingsReceivedRef.current && serverTs === 0;
+        if (!isStaleDefaultAfterCloud && serverTs >= latestGroupSettingsTsRef.current) {
           latestGroupSettingsTsRef.current = serverTs;
           setGroupSettings(serverData.groupSettings);
           saveGroupSettings(serverData.groupSettings);
@@ -1599,43 +1643,142 @@ export default function App() {
     return () => window.clearInterval(poll);
   }, [session, syncFromServer]);
 
-  // Cloud Firestore real-time persistence subscriptions
+  // Cloud Firestore real-time persistence subscriptions (Cloud-first merge, never overwrite newer Cloud state with cold device defaults)
   const syncAllToFirestore = useCallback(async () => {
     if (!isCloudConnectedRef.current) return;
     setIsSyncingCloud(true);
     try {
-      const currentPkgs = packagesRef.current;
-      for (const pkg of currentPkgs) {
-        await upsertStorePackage(pkg);
+      const [cloudSettings, cloudPkgs, cloudOrders] = await Promise.all([
+        fetchStoreSettingsFromServer().catch(() => null),
+        fetchStorePackagesFromServer().catch(() => [] as RobuxPackage[]),
+        fetchStoreOrdersFromServer().catch(() => [] as OrderRecord[]),
+      ]);
+
+      // 1. Group Settings: adopt cloud settings if newer or if local device has default ts === 0
+      if (!inFlightGroupSettingsRef.current) {
+        const localSettings = groupSettingsRef.current;
+        const localTs = localSettings.updatedAtMs ?? 0;
+        const cloudTs = cloudSettings?.updatedAtMs ?? 0;
+        if (cloudSettings && (localTs === 0 || cloudTs >= localTs)) {
+          cloudSettingsReceivedRef.current = true;
+          latestGroupSettingsTsRef.current = cloudTs;
+          setGroupSettings(cloudSettings);
+          saveGroupSettings(cloudSettings);
+        } else if (!cloudSettings || localTs > cloudTs) {
+          await saveStoreGroupSettings(localSettings);
+        }
       }
-      await saveStoreGroupSettings(groupSettingsRef.current);
-      const deletedOrders = loadDeletedOrderIds();
-      const currentOrders = ordersRef.current;
-      for (const ord of currentOrders) {
-        if (!deletedOrders.has(ord.id) && !inFlightDeletedOrderIdsRef.current.has(ord.id)) {
-          await upsertStoreOrder(ord);
-          if (ord.transactionId && ord.status !== 'Waiting' && ord.status !== 'Cancelled') {
-            const normMethod: 'Nagad' | 'Rocket' | 'bKash' =
-              ord.paymentMethod.toLowerCase().includes('rocket')
-                ? 'Rocket'
-                : ord.paymentMethod.toLowerCase().includes('bkash')
-                ? 'bKash'
-                : 'Nagad';
-            await reserveUniqueTrxIdInFirestore({
-              trxId: ord.transactionId,
-              method: normMethod,
-              orderId: ord.id,
-              orderNumber: ord.orderNumber,
-              userEmail: ord.userEmail,
-              amountBdt: ord.priceBdt,
-              status: ord.paymentFlag
-                ? 'flagged_mismatch'
-                : ord.paymentVerified || ord.status === 'Approved' || ord.status === 'Completed'
-                ? 'verified_approved'
-                : 'reserved_pending',
-              usedAt: ord.confirmedAt || ord.createdAt,
-            }).catch(() => {});
+
+      // 2. Packages: adopt cloud catalog first if present; only push truly unsynced custom additions or empty catalog seed
+      const deletedPkgIds = loadDeletedPackageIds();
+      const pushedPkgIds = loadPushedPackageIds();
+      const defaultPkgIds = new Set(DEFAULT_ROBUX_PACKAGES.map((p) => p.id));
+
+      if (cloudPkgs.length > 0) {
+        cloudPackagesCountRef.current = cloudPkgs.length;
+        const mergedPkgMap = new Map<string, RobuxPackage>();
+        for (const cp of cloudPkgs) {
+          if (!deletedPkgIds.has(cp.id) && !inFlightDeletedPackageIdsRef.current.has(cp.id)) {
+            mergedPkgMap.set(cp.id, cp);
+            markPackageIdPushed(cp.id);
           }
+        }
+        const unsyncedLocalPkgs = packagesRef.current.filter(
+          (lp) =>
+            !deletedPkgIds.has(lp.id) &&
+            !inFlightDeletedPackageIdsRef.current.has(lp.id) &&
+            !mergedPkgMap.has(lp.id) &&
+            (inFlightPackageIdsRef.current.has(lp.id) ||
+              (!defaultPkgIds.has(lp.id) && !pushedPkgIds.has(lp.id)))
+        );
+        for (const up of unsyncedLocalPkgs) {
+          mergedPkgMap.set(up.id, up);
+          await upsertStorePackage(up).catch(() => {});
+          markPackageIdPushed(up.id);
+        }
+        const mergedPkgs = Array.from(mergedPkgMap.values()).sort(
+          (a, b) => a.robux - b.robux
+        );
+        if (mergedPkgs.length > 0) {
+          setPackages(mergedPkgs);
+          savePackages(mergedPkgs);
+        }
+      } else {
+        for (const pkg of packagesRef.current) {
+          if (!deletedPkgIds.has(pkg.id) && !inFlightDeletedPackageIdsRef.current.has(pkg.id)) {
+            await upsertStorePackage(pkg).catch(() => {});
+            markPackageIdPushed(pkg.id);
+          }
+        }
+      }
+
+      // 3. Orders: merge cloud orders first before pushing local orders missing from cloud
+      const deletedOrders = loadDeletedOrderIds();
+      const byOrderId = new Map<string, OrderRecord>();
+      const seenCloudOrderIds = new Set<string>();
+      for (const co of cloudOrders) {
+        if (deletedOrders.has(co.id) || inFlightDeletedOrderIdsRef.current.has(co.id)) {
+          void removeStoreOrder(co.id).catch(() => {});
+          void removePublicFeedItem(co.id).catch(() => {});
+          continue;
+        }
+        seenCloudOrderIds.add(co.id);
+        byOrderId.set(co.id, co);
+        markOrderIdPushed(co.id);
+      }
+      cloudOrderIdsRef.current = seenCloudOrderIds;
+
+      const localOrdersToPush: OrderRecord[] = [];
+      for (const lo of ordersRef.current) {
+        if (deletedOrders.has(lo.id) || inFlightDeletedOrderIdsRef.current.has(lo.id)) {
+          continue;
+        }
+        if (!byOrderId.has(lo.id) || inFlightOrderIdsRef.current.has(lo.id)) {
+          byOrderId.set(lo.id, lo);
+          localOrdersToPush.push(lo);
+        }
+      }
+
+      const mergedOrders = Array.from(byOrderId.values()).sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+      setOrders(mergedOrders);
+      saveOrders(mergedOrders);
+
+      for (const ord of localOrdersToPush) {
+        await upsertStoreOrder(ord).catch(() => {});
+        markOrderIdPushed(ord.id);
+      }
+
+      for (const ord of mergedOrders) {
+        if (
+          ord.status === 'Pending' ||
+          ord.status === 'Approved' ||
+          ord.status === 'Completed'
+        ) {
+          await upsertPublicFeedItem(ord).catch(() => {});
+        }
+        if (ord.transactionId && ord.status !== 'Waiting' && ord.status !== 'Cancelled') {
+          const normMethod: 'Nagad' | 'Rocket' | 'bKash' =
+            ord.paymentMethod.toLowerCase().includes('rocket')
+              ? 'Rocket'
+              : ord.paymentMethod.toLowerCase().includes('bkash')
+              ? 'bKash'
+              : 'Nagad';
+          await reserveUniqueTrxIdInFirestore({
+            trxId: ord.transactionId,
+            method: normMethod,
+            orderId: ord.id,
+            orderNumber: ord.orderNumber,
+            userEmail: ord.userEmail,
+            amountBdt: ord.priceBdt,
+            status: ord.paymentFlag
+              ? 'flagged_mismatch'
+              : ord.paymentVerified || ord.status === 'Approved' || ord.status === 'Completed'
+              ? 'verified_approved'
+              : 'reserved_pending',
+            usedAt: ord.confirmedAt || ord.createdAt,
+          }).catch(() => {});
         }
       }
       for (const logItem of paymentSecurityLogsRef.current.slice(0, 60)) {
@@ -1682,6 +1825,7 @@ export default function App() {
 
     const unsubSettings = subscribeStoreSettings((cloudSettings) => {
       if (!cloudSettings || inFlightGroupSettingsRef.current) return;
+      cloudSettingsReceivedRef.current = true;
       const cloudTs = cloudSettings.updatedAtMs ?? 0;
       if (cloudTs < latestGroupSettingsTsRef.current) return;
       latestGroupSettingsTsRef.current = cloudTs;
@@ -1689,9 +1833,14 @@ export default function App() {
       saveGroupSettings(cloudSettings);
     });
 
+    const unsubPublicFeed = subscribePublicFeed((items) => {
+      setPublicFeedItems(items);
+    });
+
     return () => {
       unsubPkgs();
       unsubSettings();
+      unsubPublicFeed();
     };
   }, []);
 
@@ -1703,15 +1852,29 @@ export default function App() {
       const deletedIds = loadDeletedOrderIds();
       const seenCloudIds = new Set<string>();
       const byId = new Map<string, OrderRecord>();
+      const feedById = new Map(publicFeedItemsRef.current.map((f) => [f.id, f]));
       for (const co of cloudOrders) {
         if (deletedIds.has(co.id) || inFlightDeletedOrderIdsRef.current.has(co.id)) {
           // Purge previously deleted orders from Firestore permanently so they never come back
           void removeStoreOrder(co.id).catch(() => {});
+          void removePublicFeedItem(co.id).catch(() => {});
           continue;
         }
         seenCloudIds.add(co.id);
         byId.set(co.id, co);
         markOrderIdPushed(co.id);
+
+        if (
+          (co.status === 'Pending' || co.status === 'Approved' || co.status === 'Completed') &&
+          co.priceBdt > 0
+        ) {
+          const existingFeed = feedById.get(co.id);
+          if (!existingFeed || existingFeed.status !== co.status) {
+            void upsertPublicFeedItem(co).catch(() => {});
+          }
+        } else if (co.status === 'Cancelled' && feedById.has(co.id)) {
+          void removePublicFeedItem(co.id).catch(() => {});
+        }
       }
       cloudOrderIdsRef.current = seenCloudIds;
       for (const lo of ordersRef.current) {
@@ -1748,6 +1911,49 @@ export default function App() {
       unsubSecurityLogs();
     };
   }, [isAdmin, isCloudConnected, syncAllToFirestore]);
+
+  useEffect(() => {
+    if (
+      session?.role !== 'user' ||
+      !firebaseUser?.emailVerified ||
+      !firebaseUser.email ||
+      firebaseUser.email.toLowerCase() !== session.email.toLowerCase()
+    ) {
+      return;
+    }
+
+    const unsubCustomerOrders = subscribeCustomerStoreOrders(
+      session.email,
+      (cloudCustomerOrders) => {
+        const deletedIds = loadDeletedOrderIds();
+        const byId = new Map<string, OrderRecord>();
+        for (const ord of ordersRef.current) {
+          if (!deletedIds.has(ord.id) && !inFlightDeletedOrderIdsRef.current.has(ord.id)) {
+            byId.set(ord.id, ord);
+          }
+        }
+        for (const co of cloudCustomerOrders) {
+          if (deletedIds.has(co.id) || inFlightDeletedOrderIdsRef.current.has(co.id)) {
+            continue;
+          }
+          if (!inFlightOrderIdsRef.current.has(co.id)) {
+            byId.set(co.id, co);
+          }
+          markOrderIdPushed(co.id);
+        }
+        const merged = Array.from(byId.values()).sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+        setOrders(merged);
+        saveOrders(merged);
+      }
+    );
+
+    return () => {
+      unsubCustomerOrders();
+    };
+  }, [session?.role, session?.email, firebaseUser]);
 
   // Validate stored admin or customer sessions against server-signed tokens on mount
   useEffect(() => {
@@ -2155,6 +2361,10 @@ export default function App() {
         method: 'PATCH',
         headers: getAdminAuthHeaders(),
         body: JSON.stringify({
+          title: updatedPkg.title,
+          tierLabel: updatedPkg.tierLabel,
+          category: updatedPkg.category,
+          originalPriceBdt: updatedPkg.originalPriceBdt,
           priceBdt: updatedPkg.priceBdt,
           deliveryNote: updatedPkg.deliveryNote,
           image: updatedPkg.image,
@@ -2269,6 +2479,15 @@ export default function App() {
 
       if (isCloudConnectedRef.current && nextOrder) {
         await upsertStoreOrder(nextOrder).catch(() => {});
+        if (status === 'Cancelled') {
+          await removePublicFeedItem(nextOrder.id).catch(() => {});
+        } else if (
+          status === 'Pending' ||
+          status === 'Approved' ||
+          status === 'Completed'
+        ) {
+          await upsertPublicFeedItem(nextOrder).catch(() => {});
+        }
         if (nextOrder.transactionId && isConfirmed) {
           const normMethod: 'Nagad' | 'Rocket' | 'bKash' =
             nextOrder.paymentMethod.toLowerCase().includes('rocket')
@@ -2406,6 +2625,7 @@ export default function App() {
       .finally(async () => {
         if (isCloudConnectedRef.current) {
           await removeStoreOrder(orderId).catch(() => {});
+          await removePublicFeedItem(orderId).catch(() => {});
         }
         inFlightDeletedOrderIdsRef.current.delete(orderId);
       });
@@ -2512,16 +2732,15 @@ export default function App() {
           o.status === 'Waiting'
       );
       if (waitingOrd) {
+        const updatedWaiting: OrderRecord = {
+          ...waitingOrd,
+          packageId: pkg.id,
+          packageTitle: pkg.title,
+          robuxAmount: pkg.robux,
+          priceBdt: pkg.priceBdt,
+        };
         const nextOrders = orders.map((o) =>
-          o.id === waitingOrd.id
-            ? {
-                ...o,
-                packageId: pkg.id,
-                packageTitle: pkg.title,
-                robuxAmount: pkg.robux,
-                priceBdt: pkg.priceBdt,
-              }
-            : o
+          o.id === waitingOrd.id ? updatedWaiting : o
         );
         setOrders(nextOrders);
         saveOrders(nextOrders);
@@ -2535,6 +2754,18 @@ export default function App() {
             priceBdt: pkg.priceBdt,
           }),
         }).catch(() => {});
+        const canWriteCloudOrder =
+          isCloudConnectedRef.current ||
+          Boolean(
+            firebaseUserRef.current?.emailVerified &&
+              firebaseUserRef.current.email?.toLowerCase() === userEmail.toLowerCase()
+          );
+        if (canWriteCloudOrder) {
+          void upsertStoreOrder(updatedWaiting, {
+            isAdminMode: isCloudConnectedRef.current,
+            mode: 'update',
+          }).catch(() => {});
+        }
       }
     }
 
@@ -2898,28 +3129,48 @@ export default function App() {
         flagMessage: submitData.flagMessage,
       });
 
-      if (isCloudConnectedRef.current) {
-        void upsertStoreOrder(savedOrder).catch(() => {});
+      const canWriteCloudOrder =
+        isCloudConnectedRef.current ||
+        Boolean(
+          firebaseUserRef.current?.emailVerified &&
+            firebaseUserRef.current.email?.toLowerCase() === savedOrder.userEmail.toLowerCase()
+        );
+      if (canWriteCloudOrder) {
+        void upsertStoreOrder(savedOrder, {
+          isAdminMode: isCloudConnectedRef.current,
+          mode: existingWaiting ? 'update' : 'create',
+        }).catch(() => {});
+        if (
+          isCloudConnectedRef.current &&
+          (savedOrder.status === 'Pending' ||
+            savedOrder.status === 'Approved' ||
+            savedOrder.status === 'Completed')
+        ) {
+          void upsertPublicFeedItem(savedOrder).catch(() => {});
+        }
         const normMethod: 'Nagad' | 'Rocket' | 'bKash' =
           methodLabel.toLowerCase().includes('rocket')
             ? 'Rocket'
             : methodLabel.toLowerCase().includes('bkash')
             ? 'bKash'
             : 'Nagad';
-        void reserveUniqueTrxIdInFirestore({
-          trxId: submitData.normalizedTrxId || cleanTrxId,
-          method: normMethod,
-          orderId: savedOrder.id,
-          orderNumber: savedOrder.orderNumber,
-          userEmail: savedOrder.userEmail,
-          amountBdt: savedOrder.priceBdt,
-          status: submitData.flagged
-            ? 'flagged_mismatch'
-            : submitData.verified
-            ? 'verified_approved'
-            : 'reserved_pending',
-          usedAt: savedOrder.confirmedAt || savedOrder.createdAt,
-        }).catch(() => {});
+        void reserveUniqueTrxIdInFirestore(
+          {
+            trxId: submitData.normalizedTrxId || cleanTrxId,
+            method: normMethod,
+            orderId: savedOrder.id,
+            orderNumber: savedOrder.orderNumber,
+            userEmail: savedOrder.userEmail,
+            amountBdt: savedOrder.priceBdt,
+            status: submitData.flagged
+              ? 'flagged_mismatch'
+              : submitData.verified
+              ? 'verified_approved'
+              : 'reserved_pending',
+            usedAt: savedOrder.confirmedAt || savedOrder.createdAt,
+          },
+          isCloudConnectedRef.current
+        ).catch(() => {});
       }
 
       void syncFromServer();
@@ -3197,6 +3448,7 @@ export default function App() {
               isCloudConnected={isCloudConnected}
               connectedCloudEmail={firebaseUser?.email || null}
               isSyncingCloud={isSyncingCloud}
+              persistenceMode={persistenceMode}
               onConnectCloud={(force) => void handleConnectCloud(force)}
               onSyncCloudNow={() => void syncAllToFirestore()}
               onSignOut={handleSignOut}
@@ -3666,8 +3918,35 @@ export default function App() {
             {(() => {
               const liveAvailable = groupSettings?.availableRobux ?? 25400;
               const isGlobalOutOfStock = liveAvailable <= 0;
-              const recentOrders = orders
-                .filter((o) => normalizeOrderStatus(o.status) !== 'Cancelled')
+              const feedMap = new Map<
+                string,
+                { id: string; packageTitle: string; priceBdt: number; createdAt: string }
+              >();
+              for (const ord of orders) {
+                if (normalizeOrderStatus(ord.status) !== 'Cancelled') {
+                  feedMap.set(ord.id, {
+                    id: ord.id,
+                    packageTitle: ord.packageTitle,
+                    priceBdt: ord.priceBdt,
+                    createdAt: ord.createdAt,
+                  });
+                }
+              }
+              for (const fi of publicFeedItems) {
+                if (!feedMap.has(fi.id)) {
+                  feedMap.set(fi.id, {
+                    id: fi.id,
+                    packageTitle: fi.packageTitle,
+                    priceBdt: fi.priceBdt,
+                    createdAt: fi.createdAtIso,
+                  });
+                }
+              }
+              const recentOrders = Array.from(feedMap.values())
+                .sort(
+                  (a, b) =>
+                    new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+                )
                 .slice(0, 4);
 
               return (

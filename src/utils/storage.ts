@@ -60,6 +60,12 @@ export function loadPackages(): RobuxPackage[] {
       typeof pkg.image === 'string' && pkg.image.trim()
         ? pkg.image.trim()
         : '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+    ...(typeof pkg.category === 'string' && pkg.category.trim()
+      ? { category: pkg.category.trim() }
+      : {}),
+    ...(typeof pkg.originalPriceBdt === 'number' && pkg.originalPriceBdt > 0
+      ? { originalPriceBdt: Number(pkg.originalPriceBdt) }
+      : {}),
   }));
 }
 
@@ -176,10 +182,12 @@ export function loadGroupSettings(): GroupSettings {
     groupId: TARGET_GROUP_ID,
     groupUrl: ROBLOX_GROUP_URL,
     availableRobux: 25400,
+    updatedAtMs: 0,
   });
   return {
     ...settings,
     availableRobux: typeof settings.availableRobux === 'number' ? settings.availableRobux : 25400,
+    updatedAtMs: typeof settings.updatedAtMs === 'number' ? settings.updatedAtMs : 0,
   };
 }
 

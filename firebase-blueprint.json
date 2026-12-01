@@ -183,10 +183,18 @@
           "minLength": 0,
           "maxLength": 80
         },
+        "category": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "originalPriceBdt": {
+          "type": "number"
+        },
         "image": {
           "type": "string",
           "minLength": 0,
-          "maxLength": 500
+          "maxLength": 350000
         },
         "createdAt": {
           "type": "string",
@@ -515,6 +523,60 @@
         "createdAtIso",
         "createdAt"
       ]
+    },
+    "PublicFeedItem": {
+      "title": "PublicFeedItem",
+      "description": "Anonymized zero-PII storefront live-feed order summary synchronized by admin.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderNumber": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "packageTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "priceBdt": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Pending", "Approved", "Completed"]
+        },
+        "createdAtIso": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "orderNumber",
+        "packageTitle",
+        "priceBdt",
+        "status",
+        "createdAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -549,6 +611,10 @@
     "/paymentSecurityLogs/{logId}": {
       "schema": { "$ref": "#/entities/PaymentSecurityLog" },
       "description": "Immutable security audit logs for payment verifications and fraud alerts."
+    },
+    "/publicFeed/{feedId}": {
+      "schema": { "$ref": "#/entities/PublicFeedItem" },
+      "description": "Anonymized zero-PII storefront live-feed summaries."
     }
   }
 }

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -31,9 +32,11 @@ import {
   verifyAndProcessCustomerPayment,
   verifyCustomerPassword,
   verifyFirebaseAdminIdToken,
+  verifyFirebaseGoogleIdToken,
   verifyWebhookRequest,
   withPaymentLock,
 } from './_paymentSecurity.js';
+import { getPersistenceMode, readStoreFromKv, writeStoreToKv } from './_storePersistence.js';
 
 const STORE_FILE = path.join('/tmp', 'robuxora-store.json');
 
@@ -41,13 +44,69 @@ const DEFAULT_STORE = {
   schemaVersion: 2,
   packages: [
     {
+      id: 'pkg-gift-10',
+      robux: 800,
+      title: '10$ Gift Card',
+      tierLabel: 'Gift Card',
+      priceBdt: 1450,
+      originalPriceBdt: 1600,
+      deliveryNote: 'Instant Code',
+      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+      category: "Gift Card's",
+    },
+    {
+      id: 'pkg-gift-25',
+      robux: 2000,
+      title: '25$ Gift Card',
+      tierLabel: 'Gift Card',
+      priceBdt: 3520,
+      originalPriceBdt: 3800,
+      deliveryNote: 'Instant Code',
+      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+      category: "Gift Card's",
+    },
+    {
+      id: 'pkg-bf-boss',
+      robux: 350,
+      title: '2x Boss Drop',
+      tierLabel: 'Game Pass',
+      priceBdt: 300,
+      originalPriceBdt: 350,
+      deliveryNote: 'BloxFruits Gift',
+      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+      category: 'BloxFruits',
+    },
+    {
+      id: 'pkg-bf-mastery',
+      robux: 450,
+      title: '2x Mastery',
+      tierLabel: 'Game Pass',
+      priceBdt: 380,
+      originalPriceBdt: 450,
+      deliveryNote: 'BloxFruits Gift',
+      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+      category: 'BloxFruits',
+    },
+    {
+      id: 'pkg-bf-money',
+      robux: 450,
+      title: '2x Money',
+      tierLabel: 'Game Pass',
+      priceBdt: 380,
+      originalPriceBdt: 450,
+      deliveryNote: 'BloxFruits Gift',
+      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+      category: 'BloxFruits',
+    },
+    {
       id: 'pkg-400',
       robux: 400,
       title: '400 Robux',
       tierLabel: 'Starter Vault',
       priceBdt: 590,
       deliveryNote: 'Group Payout',
-      image: '',
+      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+      category: 'Robux',
     },
     {
       id: 'pkg-800',
@@ -56,7 +115,8 @@ const DEFAULT_STORE = {
       tierLabel: 'Standard Stack',
       priceBdt: 1180,
       deliveryNote: 'Most Selected',
-      image: '',
+      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+      category: 'Robux',
     },
     {
       id: 'pkg-1700',
@@ -65,7 +125,8 @@ const DEFAULT_STORE = {
       tierLabel: 'Titanium Vault',
       priceBdt: 2350,
       deliveryNote: 'Best Value',
-      image: '',
+      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+      category: 'Robux',
     },
   ],
   orders: [],
@@ -75,6 +136,7 @@ const DEFAULT_STORE = {
     groupId: 401717676,
     groupUrl: 'https://www.roblox.com/communities/401717676/Velvet-Visions-Studio#!/about',
     availableRobux: 25400,
+    updatedAtMs: 0,
   },
   verifiedPayments: [],
   usedTrxIds: {},
@@ -169,6 +231,102 @@ function sanitizeVerifiedRobloxTimers(raw) {
   return out;
 }
 
+function normalizeStoreObject(parsed) {
+  if (!parsed || typeof parsed !== 'object') {
+    return structuredClone(DEFAULT_STORE);
+  }
+  const deletedOrderIds = Array.isArray(parsed.deletedOrderIds)
+    ? parsed.deletedOrderIds.filter((id) => typeof id === 'string')
+    : [];
+  const normalized = {
+    schemaVersion: typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1,
+    packages:
+      Array.isArray(parsed.packages) && parsed.packages.length > 0
+        ? parsed.packages.map((p) => ({
+            ...p,
+            priceBdt: Number(p.priceBdt) || 590,
+            image:
+              typeof p.image === 'string' && p.image.trim()
+                ? p.image.trim()
+                : '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+            ...(typeof p.category === 'string' && p.category.trim()
+              ? { category: p.category.trim().slice(0, 48) }
+              : {}),
+            ...(typeof p.originalPriceBdt === 'number' && p.originalPriceBdt > 0
+              ? { originalPriceBdt: Number(p.originalPriceBdt) }
+              : {}),
+          }))
+        : structuredClone(DEFAULT_STORE.packages),
+    deletedOrderIds,
+    orders: Array.isArray(parsed.orders)
+      ? parsed.orders
+          .filter((o) => !deletedOrderIds.includes(o.id))
+          .map((o) => {
+            const rawSt = String(o.status || '').trim().toLowerCase();
+            const status =
+              rawSt === 'waiting'
+                ? 'Waiting'
+                : rawSt === 'approved'
+                ? 'Approved'
+                : rawSt === 'completed'
+                ? 'Completed'
+                : rawSt === 'cancelled' || rawSt === 'canceled'
+                ? 'Cancelled'
+                : 'Pending';
+            return {
+              ...o,
+              status,
+              priceBdt: Number(o.priceBdt) || 0,
+              paymentVerified: Boolean(o.paymentVerified),
+              senderPhone: typeof o.senderPhone === 'string' ? o.senderPhone : undefined,
+              paymentFlag: typeof o.paymentFlag === 'string' ? o.paymentFlag : undefined,
+              paymentFlagReason:
+                typeof o.paymentFlagReason === 'string' ? o.paymentFlagReason : undefined,
+              confirmedAt: typeof o.confirmedAt === 'string' ? o.confirmedAt : undefined,
+            };
+          })
+      : [],
+    users: Array.isArray(parsed.users)
+      ? parsed.users.map((u) => ({
+          ...u,
+          avatar: sanitizeAvatarValue(u.avatar),
+          verificationTimer: sanitizeVerificationTimer(u.verificationTimer),
+          verifiedRobloxTimers: sanitizeVerifiedRobloxTimers(u.verifiedRobloxTimers),
+          updatedAtMs: typeof u.updatedAtMs === 'number' ? u.updatedAtMs : 0,
+        }))
+      : [],
+    groupSettings:
+      parsed.groupSettings && typeof parsed.groupSettings.groupId === 'number'
+        ? {
+            ...parsed.groupSettings,
+            availableRobux:
+              typeof parsed.groupSettings.availableRobux === 'number'
+                ? parsed.groupSettings.availableRobux
+                : 25400,
+            restockTimestamp:
+              typeof parsed.groupSettings.restockTimestamp === 'number'
+                ? parsed.groupSettings.restockTimestamp
+                : undefined,
+            updatedAtMs:
+              typeof parsed.groupSettings.updatedAtMs === 'number'
+                ? parsed.groupSettings.updatedAtMs
+                : 0,
+          }
+        : structuredClone(DEFAULT_STORE.groupSettings),
+    verifiedPayments: Array.isArray(parsed.verifiedPayments) ? parsed.verifiedPayments : [],
+    usedTrxIds:
+      parsed.usedTrxIds && typeof parsed.usedTrxIds === 'object' ? parsed.usedTrxIds : {},
+    paymentSecurityLogs: Array.isArray(parsed.paymentSecurityLogs)
+      ? parsed.paymentSecurityLogs
+      : [],
+    usedWebhookNonces:
+      parsed.usedWebhookNonces && typeof parsed.usedWebhookNonces === 'object'
+        ? parsed.usedWebhookNonces
+        : {},
+  };
+  return normalizeSecurityDatabaseFields(normalized);
+}
+
 function ensureStoreFile() {
   try {
     if (!fs.existsSync(STORE_FILE)) {
@@ -178,87 +336,7 @@ function ensureStoreFile() {
     }
     const raw = fs.readFileSync(STORE_FILE, 'utf8');
     const parsed = JSON.parse(raw);
-    const deletedOrderIds = Array.isArray(parsed.deletedOrderIds)
-      ? parsed.deletedOrderIds.filter((id) => typeof id === 'string')
-      : [];
-    const normalized = {
-      schemaVersion: typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1,
-      packages:
-        Array.isArray(parsed.packages) && parsed.packages.length > 0
-          ? parsed.packages.map((p) => ({
-              ...p,
-              priceBdt: Number(p.priceBdt) || 590,
-              image: typeof p.image === 'string' && p.image.trim() ? p.image.trim() : '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
-            }))
-          : structuredClone(DEFAULT_STORE.packages),
-      deletedOrderIds,
-      orders: Array.isArray(parsed.orders)
-        ? parsed.orders
-            .filter((o) => !deletedOrderIds.includes(o.id))
-            .map((o) => {
-              const rawSt = String(o.status || '').trim().toLowerCase();
-              const status =
-                rawSt === 'waiting'
-                  ? 'Waiting'
-                  : rawSt === 'approved'
-                  ? 'Approved'
-                  : rawSt === 'completed'
-                  ? 'Completed'
-                  : rawSt === 'cancelled' || rawSt === 'canceled'
-                  ? 'Cancelled'
-                  : 'Pending';
-              return {
-                ...o,
-                status,
-                priceBdt: Number(o.priceBdt) || 0,
-                paymentVerified: Boolean(o.paymentVerified),
-                senderPhone: typeof o.senderPhone === 'string' ? o.senderPhone : undefined,
-                paymentFlag: typeof o.paymentFlag === 'string' ? o.paymentFlag : undefined,
-                paymentFlagReason:
-                  typeof o.paymentFlagReason === 'string' ? o.paymentFlagReason : undefined,
-                confirmedAt: typeof o.confirmedAt === 'string' ? o.confirmedAt : undefined,
-              };
-            })
-        : [],
-      users: Array.isArray(parsed.users)
-        ? parsed.users.map((u) => ({
-            ...u,
-            avatar: sanitizeAvatarValue(u.avatar),
-            verificationTimer: sanitizeVerificationTimer(u.verificationTimer),
-            verifiedRobloxTimers: sanitizeVerifiedRobloxTimers(u.verifiedRobloxTimers),
-            updatedAtMs: typeof u.updatedAtMs === 'number' ? u.updatedAtMs : 0,
-          }))
-        : [],
-      groupSettings:
-        parsed.groupSettings && typeof parsed.groupSettings.groupId === 'number'
-          ? {
-              ...parsed.groupSettings,
-              availableRobux:
-                typeof parsed.groupSettings.availableRobux === 'number'
-                  ? parsed.groupSettings.availableRobux
-                  : 25400,
-              restockTimestamp:
-                typeof parsed.groupSettings.restockTimestamp === 'number'
-                  ? parsed.groupSettings.restockTimestamp
-                  : undefined,
-              updatedAtMs:
-                typeof parsed.groupSettings.updatedAtMs === 'number'
-                  ? parsed.groupSettings.updatedAtMs
-                  : 0,
-            }
-          : structuredClone(DEFAULT_STORE.groupSettings),
-      verifiedPayments: Array.isArray(parsed.verifiedPayments) ? parsed.verifiedPayments : [],
-      usedTrxIds:
-        parsed.usedTrxIds && typeof parsed.usedTrxIds === 'object' ? parsed.usedTrxIds : {},
-      paymentSecurityLogs: Array.isArray(parsed.paymentSecurityLogs)
-        ? parsed.paymentSecurityLogs
-        : [],
-      usedWebhookNonces:
-        parsed.usedWebhookNonces && typeof parsed.usedWebhookNonces === 'object'
-          ? parsed.usedWebhookNonces
-          : {},
-    };
-    const migrated = normalizeSecurityDatabaseFields(normalized);
+    const migrated = normalizeStoreObject(parsed);
     if ((parsed.schemaVersion || 1) < 2) {
       writeStoreFile(migrated);
     }
@@ -276,6 +354,21 @@ function writeStoreFile(store) {
   } catch {
     // Ignore ephemeral filesystem errors gracefully
   }
+}
+
+async function ensureStoreLoaded() {
+  const kvStore = await readStoreFromKv();
+  if (kvStore && typeof kvStore === 'object') {
+    const normalized = normalizeStoreObject(kvStore);
+    writeStoreFile(normalized);
+    return normalized;
+  }
+  return ensureStoreFile();
+}
+
+async function writeStoreAsync(store) {
+  writeStoreFile(store);
+  await writeStoreToKv(store);
 }
 
 export default async function handler(req, res) {
@@ -300,7 +393,7 @@ export default async function handler(req, res) {
     return;
   }
 
-  let store = ensureStoreFile();
+  let store = await ensureStoreLoaded();
 
   // POST /api/admin/login (strict exact email + rate limiting)
   if (parts[0] === 'admin' && parts[1] === 'login' && parts.length === 2 && method === 'POST') {
@@ -316,7 +409,7 @@ export default async function handler(req, res) {
         ip: clientIp,
         flagged: true,
       });
-      writeStoreFile(store);
+      await writeStoreAsync(store);
       res.setHeader('Retry-After', String(rate.retryAfterSec));
       res.status(429).json({
         error: `Too many failed login attempts. Wait ${rate.retryAfterSec} seconds and try again.`,
@@ -354,7 +447,7 @@ export default async function handler(req, res) {
         ip: clientIp,
         flagged: true,
       });
-      writeStoreFile(store);
+      await writeStoreAsync(store);
       res.status(401).json({ error: 'Invalid Admin email or password.' });
       return;
     }
@@ -395,11 +488,14 @@ export default async function handler(req, res) {
 
   // GET /api/store (redacts payment ledger, security logs, passwords, customer PII, and other users' orders)
   if (parts[0] === 'store' && parts.length === 1 && method === 'GET') {
+    const publicView = getPublicStoreView(store, {
+      isAdmin: adminAuthed,
+      customerEmail: customerSession?.email || '',
+    });
     res.status(200).json(
-      getPublicStoreView(store, {
-        isAdmin: adminAuthed,
-        customerEmail: customerSession?.email || '',
-      })
+      adminAuthed
+        ? { ...publicView, persistenceMode: getPersistenceMode() }
+        : publicView
     );
     return;
   }
@@ -439,7 +535,7 @@ export default async function handler(req, res) {
           : {}),
       };
       store.packages = [...store.packages.filter((p) => p.id !== pkg.id), pkg];
-      writeStoreFile(store);
+      await writeStoreAsync(store);
       res.status(201).json(pkg);
       return;
     }
@@ -458,6 +554,14 @@ export default async function handler(req, res) {
         }
         const updated = {
           ...existing,
+          title:
+            typeof body.title === 'string' && body.title.trim()
+              ? body.title.trim().slice(0, 80)
+              : existing.title,
+          tierLabel:
+            typeof body.tierLabel === 'string' && body.tierLabel.trim()
+              ? body.tierLabel.trim().slice(0, 80)
+              : existing.tierLabel,
           priceBdt: Number(body.priceBdt) > 0 ? Number(body.priceBdt) : existing.priceBdt,
           deliveryNote:
             typeof body.deliveryNote === 'string' && body.deliveryNote.trim()
@@ -472,13 +576,13 @@ export default async function handler(req, res) {
             : {}),
         };
         store.packages = store.packages.map((p) => (p.id === id ? updated : p));
-        writeStoreFile(store);
+        await writeStoreAsync(store);
         res.status(200).json(updated);
         return;
       }
       if (method === 'DELETE') {
         store.packages = store.packages.filter((p) => p.id !== id);
-        writeStoreFile(store);
+        await writeStoreAsync(store);
         res.status(200).json({ ok: true });
         return;
       }
@@ -511,7 +615,7 @@ export default async function handler(req, res) {
         ? body.updatedAtMs
         : Date.now();
     store.groupSettings = { groupId, groupUrl, availableRobux, restockTimestamp, updatedAtMs };
-    writeStoreFile(store);
+    await writeStoreAsync(store);
     res.status(200).json(store.groupSettings);
     return;
   }
@@ -520,7 +624,7 @@ export default async function handler(req, res) {
   if (parts[0] === 'orders') {
     if (parts.length === 1 && method === 'POST') {
       await withPaymentLock(async () => {
-        store = ensureStoreFile();
+        store = await ensureStoreLoaded();
         if (!body.id || !body.orderNumber || !body.packageTitle || !body.userEmail) {
           res.status(400).json({ error: 'Invalid order payload' });
           return;
@@ -561,7 +665,7 @@ export default async function handler(req, res) {
             ip: getClientIp(req),
             flagged: true,
           });
-          writeStoreFile(store);
+          await writeStoreAsync(store);
           res.status(403).json({ error: 'Payments cannot be approved from the client side.' });
           return;
         }
@@ -604,7 +708,7 @@ export default async function handler(req, res) {
               ip: getClientIp(req),
               flagged: true,
             });
-            writeStoreFile(store);
+            await writeStoreAsync(store);
             res.status(409).json({
               error: `Duplicate Transaction ID blocked: TrxID ${cleanTrx} has already been used (${dup.orderNumber}).`,
             });
@@ -651,7 +755,7 @@ export default async function handler(req, res) {
               : undefined,
         };
         store.orders = [created, ...store.orders];
-        writeStoreFile(store);
+        await writeStoreAsync(store);
         res.status(201).json(created);
       });
       return;
@@ -661,7 +765,7 @@ export default async function handler(req, res) {
       const id = parts[1];
       if (method === 'PATCH') {
         await withPaymentLock(async () => {
-          store = ensureStoreFile();
+          store = await ensureStoreLoaded();
           if (body.status !== undefined && !VALID_STATUSES.has(body.status)) {
             res.status(400).json({ error: 'Invalid order status' });
             return;
@@ -703,7 +807,7 @@ export default async function handler(req, res) {
               ip: getClientIp(req),
               flagged: true,
             });
-            writeStoreFile(store);
+            await writeStoreAsync(store);
             res.status(403).json({
               error: 'Unauthorized: only server verification or Admin can approve orders or unlock timers.',
             });
@@ -798,7 +902,7 @@ export default async function handler(req, res) {
           }
 
           store.orders = store.orders.map((o) => (o.id === id ? updated : o));
-          writeStoreFile(store);
+          await writeStoreAsync(store);
           res.status(200).json(updated);
         });
         return;
@@ -812,7 +916,7 @@ export default async function handler(req, res) {
           store.deletedOrderIds = [id, ...store.deletedOrderIds].slice(0, 500);
         }
         store.orders = store.orders.filter((o) => o.id !== id);
-        writeStoreFile(store);
+        await writeStoreAsync(store);
         res.status(200).json({ ok: true, deletedOrderIds: store.deletedOrderIds });
         return;
       }
@@ -851,7 +955,7 @@ export default async function handler(req, res) {
       }
       if (method === 'POST') {
         await withPaymentLock(async () => {
-          store = ensureStoreFile();
+          store = await ensureStoreLoaded();
           const payMethod = normalizeMethodName(body.method || 'Nagad');
           const check = validateMfsTrxId(payMethod, body.trxId || '');
           const senderCheck = validateSenderPhone(body.senderPhone || '');
@@ -883,7 +987,7 @@ export default async function handler(req, res) {
               ip: getClientIp(req),
               flagged: true,
             });
-            writeStoreFile(store);
+            await writeStoreAsync(store);
             res
               .status(409)
               .json({ error: `TrxID ${check.normalized} is already in the payment inbox.` });
@@ -1007,7 +1111,7 @@ export default async function handler(req, res) {
             });
           }
           store.verifiedPayments = [entry, ...store.verifiedPayments];
-          writeStoreFile(store);
+          await writeStoreAsync(store);
           res.status(201).json({ entry, autoApprovedOrder });
         });
         return;
@@ -1021,14 +1125,14 @@ export default async function handler(req, res) {
       }
       const id = parts[2];
       store.verifiedPayments = store.verifiedPayments.filter((p) => p.id !== id);
-      writeStoreFile(store);
+      await writeStoreAsync(store);
       res.status(200).json({ ok: true });
       return;
     }
 
     if (parts[1] === 'webhook' && parts.length === 2 && method === 'POST') {
       await withPaymentLock(async () => {
-        store = ensureStoreFile();
+        store = await ensureStoreLoaded();
         const clientIp = getClientIp(req);
         const authCheck = verifyWebhookRequest(req, rawBody, store);
         if (!authCheck.ok) {
@@ -1040,7 +1144,7 @@ export default async function handler(req, res) {
             ip: clientIp,
             flagged: true,
           });
-          writeStoreFile(store);
+          await writeStoreAsync(store);
           res.status(authCheck.status || 401).json({ error: authCheck.error });
           return;
         }
@@ -1065,7 +1169,7 @@ export default async function handler(req, res) {
               ip: clientIp,
               flagged: Boolean(strictParsed.suspicious),
             });
-            writeStoreFile(store);
+            await writeStoreAsync(store);
             res.status(400).json({ error: strictParsed.error });
             return;
           }
@@ -1095,7 +1199,7 @@ export default async function handler(req, res) {
               ip: clientIp,
               flagged: true,
             });
-            writeStoreFile(store);
+            await writeStoreAsync(store);
             res.status(400).json({ error: trxCheck.error || 'Invalid structured webhook payload.' });
             return;
           }
@@ -1112,7 +1216,7 @@ export default async function handler(req, res) {
               ip: clientIp,
               flagged: true,
             });
-            writeStoreFile(store);
+            await writeStoreAsync(store);
             res.status(400).json({ error: 'Receiver wallet mismatch.' });
             return;
           }
@@ -1133,7 +1237,7 @@ export default async function handler(req, res) {
             source: 'sms_webhook',
             ip: clientIp,
           });
-          writeStoreFile(store);
+          await writeStoreAsync(store);
           res
             .status(400)
             .json({ error: 'Could not extract TrxID and BDT amount from SMS payload.' });
@@ -1154,7 +1258,7 @@ export default async function handler(req, res) {
             ip: clientIp,
             flagged: true,
           });
-          writeStoreFile(store);
+          await writeStoreAsync(store);
           res.status(409).json({ ok: false, duplicate: true, error: `Duplicate TrxID ${parsed.trxId}.`, entry: existing });
           return;
         }
@@ -1300,7 +1404,7 @@ export default async function handler(req, res) {
           });
         }
         store.verifiedPayments = [entry, ...store.verifiedPayments];
-        writeStoreFile(store);
+        await writeStoreAsync(store);
         res.status(201).json({ ok: true, entry, autoApprovedOrder, flagged });
       });
       return;
@@ -1319,7 +1423,7 @@ export default async function handler(req, res) {
         return;
       }
       await withPaymentLock(async () => {
-        store = ensureStoreFile();
+        store = await ensureStoreLoaded();
         if (!adminAuthed && !customerSession) {
           res.status(401).json({
             valid: false,
@@ -1385,7 +1489,7 @@ export default async function handler(req, res) {
           clientIp
         );
         if (!check.ok) {
-          writeStoreFile(store);
+          await writeStoreAsync(store);
           res.status(check.status).json({
             valid: false,
             verified: false,
@@ -1468,7 +1572,7 @@ export default async function handler(req, res) {
           };
           store.orders = [savedOrder, ...store.orders];
         }
-        writeStoreFile(store);
+        await writeStoreAsync(store);
         res.status(existingWaiting ? 200 : 201).json({
           ok: true,
           valid: true,
@@ -1485,10 +1589,10 @@ export default async function handler(req, res) {
 
     if (parts[1] === 'verify' && parts.length === 2 && method === 'POST') {
       await withPaymentLock(async () => {
-        store = ensureStoreFile();
+        store = await ensureStoreLoaded();
         const result = verifyAndProcessCustomerPayment(store, body, getClientIp(req));
         if (!result.ok) {
-          writeStoreFile(store);
+          await writeStoreAsync(store);
           res.status(result.status).json({
             valid: false,
             verified: false,
@@ -1503,7 +1607,7 @@ export default async function handler(req, res) {
             p.id === result.matchedPayment.id ? { ...p, usedByOrderId: body.orderNumber } : p
           );
         }
-        writeStoreFile(store);
+        await writeStoreAsync(store);
         res.status(200).json({
           valid: true,
           verified: Boolean(result.verified),
@@ -1546,11 +1650,73 @@ export default async function handler(req, res) {
       if (!String(found.password || '').startsWith('scrypt$')) {
         const upgraded = { ...found, password: hashCustomerPassword(password) };
         store.users = store.users.map((u) => (u.id === found.id ? upgraded : u));
-        writeStoreFile(store);
+        await writeStoreAsync(store);
       }
       resetRateLimit(rateBucket);
       const token = createCustomerToken(found);
       res.status(200).json({ ok: true, user: sanitizeUserForClient(found), token });
+      return;
+    }
+
+    if (parts.length === 2 && parts[1] === 'google' && method === 'POST') {
+      const clientIp = getClientIp(req);
+      const rate = checkRateLimit(`user-google:${clientIp}`, 15, 15 * 60 * 1000);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({
+          error: `Too many sign-in requests. Please wait ${rate.retryAfterSec} seconds.`,
+        });
+        return;
+      }
+      const idToken = typeof body.firebaseIdToken === 'string' ? body.firebaseIdToken.trim() : '';
+      if (!idToken) {
+        res.status(400).json({ error: 'Missing Google authentication token.' });
+        return;
+      }
+      const payload = await verifyFirebaseGoogleIdToken(idToken).catch(() => null);
+      if (!payload || !payload.email) {
+        res.status(401).json({ error: 'Invalid or expired Google Sign-In session.' });
+        return;
+      }
+      const cleanEmail = String(payload.email).trim().toLowerCase();
+      if (verifyAdminEmail(cleanEmail)) {
+        res.status(403).json({
+          error: 'This is the Store Owner Admin account. Please use "Admin Sign In" at the bottom.',
+        });
+        return;
+      }
+      let targetUser = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
+      const googleAvatar = sanitizeAvatarValue(
+        typeof payload.picture === 'string' ? payload.picture : ''
+      );
+      const googleName = String(payload.name || cleanEmail.split('@')[0] || 'Customer')
+        .trim()
+        .slice(0, 120);
+      if (!targetUser) {
+        targetUser = {
+          id: `usr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          name: googleName || 'Customer',
+          email: cleanEmail,
+          phone: '',
+          password: hashCustomerPassword(crypto.randomBytes(24).toString('hex')),
+          avatar: googleAvatar,
+          updatedAtMs: Date.now(),
+          createdAt: new Date().toISOString(),
+        };
+        store.users = [...store.users, targetUser];
+        await writeStoreAsync(store);
+      } else if (!targetUser.avatar && googleAvatar) {
+        targetUser = {
+          ...targetUser,
+          avatar: googleAvatar,
+          updatedAtMs: Math.max(targetUser.updatedAtMs || 0, Date.now()),
+        };
+        store.users = store.users.map((u) => (u.id === targetUser.id ? targetUser : u));
+        await writeStoreAsync(store);
+      }
+      resetRateLimit(`user-google:${clientIp}`);
+      const token = createCustomerToken(targetUser);
+      res.status(200).json({ ok: true, user: sanitizeUserForClient(targetUser), token });
       return;
     }
 
@@ -1612,7 +1778,7 @@ export default async function handler(req, res) {
         createdAt: String(body.createdAt || new Date().toISOString()),
       };
       store.users = [...store.users, created];
-      writeStoreFile(store);
+      await writeStoreAsync(store);
       const token = createCustomerToken(created);
       res.status(201).json({ ...sanitizeUserForClient(created), token });
       return;
@@ -1703,7 +1869,7 @@ export default async function handler(req, res) {
             : o
         );
       }
-      writeStoreFile(store);
+      await writeStoreAsync(store);
       const rotatedToken =
         !adminAuthed && nextEmail !== prevEmailLower
           ? createCustomerToken(updated)

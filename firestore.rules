@@ -166,6 +166,8 @@ service cloud.firestore {
           'tierLabel',
           'priceBdt',
           'deliveryNote',
+          'category',
+          'originalPriceBdt',
           'image',
           'createdAt',
           'updatedAt'
@@ -187,8 +189,10 @@ service cloud.firestore {
         && data.priceBdt <= 10000000
         && data.deliveryNote is string
         && data.deliveryNote.size() <= 80
+        && (!('category' in data) || (data.category is string && data.category.size() <= 80))
+        && (!('originalPriceBdt' in data) || ((data.originalPriceBdt is int || data.originalPriceBdt is float) && data.originalPriceBdt >= 0 && data.originalPriceBdt <= 10000000))
         && data.image is string
-        && data.image.size() <= 500
+        && data.image.size() <= 350000
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -417,6 +421,49 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidPublicFeedItem(data, feedId) {
+      return data.keys().hasAll([
+          'id',
+          'orderNumber',
+          'packageTitle',
+          'priceBdt',
+          'status',
+          'createdAtIso',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'orderNumber',
+          'packageTitle',
+          'priceBdt',
+          'status',
+          'createdAtIso',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && data.id == feedId
+        && isValidId(data.id)
+        && data.orderNumber is string
+        && data.orderNumber.size() >= 4
+        && data.orderNumber.size() <= 32
+        && data.orderNumber.matches('^[A-Z0-9\\-]+$')
+        && data.packageTitle is string
+        && data.packageTitle.size() >= 1
+        && data.packageTitle.size() <= 80
+        && (data.priceBdt is int || data.priceBdt is float)
+        && data.priceBdt > 0
+        && data.priceBdt <= 10000000
+        && data.status is string
+        && data.status in ['Pending', 'Approved', 'Completed']
+        && data.createdAtIso is string
+        && data.createdAtIso.size() >= 10
+        && data.createdAtIso.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Public Storefront Packages (No PII; Admin-only writes)
     match /packages/{packageId} {
       allow get: if isValidId(packageId);
@@ -440,11 +487,42 @@ service cloud.firestore {
           'tierLabel',
           'priceBdt',
           'deliveryNote',
+          'category',
+          'originalPriceBdt',
           'image',
           'updatedAt'
         ]);
 
       allow delete: if isAdmin() && isValidId(packageId);
+    }
+
+    // Anonymized Zero-PII Public Live Feed (Admin-only writes)
+    match /publicFeed/{feedId} {
+      allow get: if isValidId(feedId);
+      allow list: if resource.data.priceBdt > 0;
+
+      allow create: if isAdmin()
+        && isValidId(feedId)
+        && isValidPublicFeedItem(incoming(), feedId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidId(feedId)
+        && isValidPublicFeedItem(incoming(), feedId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdAtIso == existing().createdAtIso
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'orderNumber',
+          'packageTitle',
+          'priceBdt',
+          'status',
+          'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(feedId);
     }
 
     // Storefront Group Settings Singleton (No PII; Admin-only writes)
@@ -474,60 +552,109 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Store Orders (PII-protected; strictly Admin-only)
+    // Store Orders (PII-protected; Admin full access, authenticated customer own-orders only)
     match /storeOrders/{orderId} {
-      allow get: if isAdmin() && isValidId(orderId);
-      allow list: if isAdmin();
+      allow get: if isValidId(orderId) && (
+        isAdmin() ||
+        (isSignedIn() && 'email' in request.auth.token && resource.data.userEmail.lower() == request.auth.token.email.lower())
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && 'email' in request.auth.token && resource.data.userEmail.lower() == request.auth.token.email.lower()
+      );
 
-      allow create: if isAdmin()
-        && isValidId(orderId)
+      allow create: if isValidId(orderId)
         && isValidStoreOrder(incoming(), orderId)
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isSignedIn()
+            && 'email' in request.auth.token
+            && incoming().userEmail.lower() == request.auth.token.email.lower()
+            && incoming().status in ['Waiting', 'Pending']
+            && (!('paymentVerified' in incoming()) || incoming().paymentVerified == false)
+            && (!('paymentFlag' in incoming()) || incoming().paymentFlag == '')
+          )
+        );
 
-      allow update: if isAdmin()
-        && isValidId(orderId)
+      allow update: if isValidId(orderId)
         && isValidStoreOrder(incoming(), orderId)
         && incoming().id == existing().id
         && incoming().createdAt == existing().createdAt
         && incoming().createdAtIso == existing().createdAtIso
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'orderNumber',
-          'userEmail',
-          'userName',
-          'userPhone',
-          'robloxUsername',
-          'robloxUserId',
-          'packageId',
-          'packageTitle',
-          'robuxAmount',
-          'priceBdt',
-          'paymentMethod',
-          'transactionId',
-          'senderPhone',
-          'paymentVerified',
-          'paymentFlag',
-          'paymentFlagReason',
-          'confirmedAt',
-          'status',
-          'verifiedAtMs',
-          'unlockAtMs',
-          'updatedAt'
-        ]);
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'orderNumber',
+              'userEmail',
+              'userName',
+              'userPhone',
+              'robloxUsername',
+              'robloxUserId',
+              'packageId',
+              'packageTitle',
+              'robuxAmount',
+              'priceBdt',
+              'paymentMethod',
+              'transactionId',
+              'senderPhone',
+              'paymentVerified',
+              'paymentFlag',
+              'paymentFlagReason',
+              'confirmedAt',
+              'status',
+              'verifiedAtMs',
+              'unlockAtMs',
+              'updatedAt'
+            ])
+          ) || (
+            isSignedIn()
+            && 'email' in request.auth.token
+            && existing().userEmail.lower() == request.auth.token.email.lower()
+            && incoming().userEmail.lower() == existing().userEmail.lower()
+            && existing().status == 'Waiting'
+            && incoming().status in ['Waiting', 'Pending', 'Cancelled']
+            && (!('paymentVerified' in incoming()) || incoming().paymentVerified == false)
+            && (!('paymentFlag' in incoming()) || incoming().paymentFlag == '')
+            && incoming().unlockAtMs == existing().unlockAtMs
+            && incoming().verifiedAtMs == existing().verifiedAtMs
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'packageId',
+              'packageTitle',
+              'robuxAmount',
+              'priceBdt',
+              'paymentMethod',
+              'transactionId',
+              'senderPhone',
+              'status',
+              'updatedAt'
+            ])
+          )
+        );
 
       allow delete: if isAdmin() && isValidId(orderId);
     }
 
-    // Unique Transaction ID index (strict Admin-only access & atomic duplicate rejection)
+    // Unique Transaction ID index (atomic duplicate rejection; Admin full, customer pending reserve)
     match /usedTrxIds/{trxId} {
       allow get: if isAdmin() && isValidId(trxId);
       allow list: if isAdmin();
 
-      allow create: if isAdmin()
-        && isValidId(trxId)
+      allow create: if isValidId(trxId)
         && isValidUniqueTrxRecord(incoming(), trxId)
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isSignedIn()
+            && 'email' in request.auth.token
+            && incoming().userEmail.lower() == request.auth.token.email.lower()
+            && incoming().status == 'reserved_pending'
+          )
+        );
 
       allow update: if isAdmin()
         && isValidId(trxId)

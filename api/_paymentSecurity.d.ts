@@ -30,6 +30,7 @@ export function applySecurityHeaders(res: unknown, isApi?: boolean): void;
 export function isSafeImageUrl(rawUrl: string): boolean;
 export function isSafeRobloxGroupUrl(rawUrl: string): boolean;
 export function hasValidImageMagicBytes(buffer: Buffer, ext: string): boolean;
+export function verifyFirebaseGoogleIdToken(idToken: string): Promise<Record<string, unknown> | null>;
 export function verifyFirebaseAdminIdToken(idToken: string): Promise<Record<string, unknown> | null>;
 export function normalizeMethodName(method: string): 'Nagad' | 'Rocket' | 'bKash';
 export function normalizePhoneNumber(rawPhone: string): string;
