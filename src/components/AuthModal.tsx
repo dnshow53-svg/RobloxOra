@@ -10,6 +10,7 @@ interface AuthModalProps {
   isOpen: boolean;
   initialMode?: AuthModalMode;
   noticeMessage?: string | null;
+  pendingCheckoutAfterAuth?: boolean;
   onClose: () => void;
   onUserSignIn: (user: RegisteredUser, token: string) => void;
   onUserSignUp: (newUser: RegisteredUser, token: string) => void;
@@ -20,6 +21,7 @@ export function AuthModal({
   isOpen,
   initialMode = 'signin',
   noticeMessage = null,
+  pendingCheckoutAfterAuth = false,
   onClose,
   onUserSignIn,
   onUserSignUp,
@@ -219,34 +221,71 @@ export function AuthModal({
     setIsGoogleAuthLoading(true);
     setError(null);
     try {
-      const { user: fbUser, isReturningCloudUser } = await signInCustomerWithGoogle();
-      const firebaseIdToken = await fbUser.getIdToken();
-      const res = await fetch('/api/users/google', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          firebaseIdToken,
-          isReturningUser: isReturningCloudUser,
-        }),
-      });
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        user?: RegisteredUser;
-        token?: string;
-        error?: string;
-      } | null;
+      const { user: fbUser, isReturningCloudUser } = await signInCustomerWithGoogle(
+        pendingCheckoutAfterAuth
+      );
+      const exchangeGoogleToken = async (forceRefresh: boolean) => {
+        const firebaseIdToken = await fbUser.getIdToken(forceRefresh);
+        const res = await fetch('/api/users/google', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            firebaseIdToken,
+            isReturningUser: isReturningCloudUser,
+          }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          user?: RegisteredUser;
+          token?: string;
+          error?: string;
+        } | null;
+        return { res, data };
+      };
+
+      let { res, data } = await exchangeGoogleToken(false);
+      if (res.status === 401) {
+        ({ res, data } = await exchangeGoogleToken(true));
+      }
+
       if (!res.ok || !data?.ok || !data.user || !data.token) {
-        setError(data?.error || 'Could not complete Google Sign In.');
+        setError(data?.error || `Could not complete Google Sign In (HTTP ${res.status}).`);
         return;
       }
       onUserSignIn(data.user, data.token);
       onClose();
     } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
       const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('popup-closed-by-user') || msg.includes('cancelled-popup-request')) {
+      if (code === 'auth/redirect-initiated') {
+        return;
+      }
+      if (
+        code === 'auth/popup-closed-by-user' ||
+        code === 'auth/cancelled-popup-request' ||
+        msg.includes('popup-closed-by-user') ||
+        msg.includes('cancelled-popup-request')
+      ) {
         setError(null);
+      } else if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        setError(
+          `Domain "${host}" is not authorized for Google Sign-In yet. Add "${host}" in Firebase Console -> Authentication -> Settings -> Authorized Domains, or sign in with Gmail & password below.`
+        );
+      } else if (
+        code === 'auth/operation-not-supported-in-this-environment' ||
+        code === 'auth/web-storage-unsupported'
+      ) {
+        setError(
+          'This browser blocks Google Sign-In popups (common inside social in-app browsers). Please open this site in Chrome/Safari or use Gmail & password below.'
+        );
+      } else if (code === 'auth/network-request-failed' || msg.includes('network-request-failed')) {
+        setError('Network error while connecting to Google. Please check your internet connection and try again.');
       } else {
-        setError('Google Sign In could not be completed. Please try again.');
+        setError(msg || 'Google Sign In could not be completed. Please try again.');
       }
     } finally {
       setIsGoogleAuthLoading(false);

@@ -322,16 +322,18 @@ export function hasValidImageMagicBytes(buffer, ext) {
 
 let cachedGoogleCerts = { certs: null, expiresAtMs: 0 };
 
-async function getFirebasePublicCerts() {
-  if (cachedGoogleCerts.certs && Date.now() < cachedGoogleCerts.expiresAtMs) {
+async function getFirebasePublicCerts(forceRefresh = false) {
+  if (!forceRefresh && cachedGoogleCerts.certs && Date.now() < cachedGoogleCerts.expiresAtMs) {
     return cachedGoogleCerts.certs;
   }
   const res = await fetch(
     'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
-    { signal: AbortSignal.timeout(5000) }
+    { signal: AbortSignal.timeout(6000) }
   );
   if (!res.ok) {
-    throw new Error('Failed to fetch Firebase public certificates.');
+    const err = new Error(`Failed to fetch Firebase public certificates (HTTP ${res.status}).`);
+    err.code = 'CERT_FETCH_FAILED';
+    throw err;
   }
   const certs = await res.json();
   const cacheControl = res.headers.get('cache-control') || '';
@@ -355,8 +357,13 @@ export async function verifyFirebaseGoogleIdToken(idToken) {
     return null;
   }
   if (!header || header.alg !== 'RS256' || !header.kid) return null;
-  const certs = await getFirebasePublicCerts();
-  const certPem = certs?.[header.kid];
+
+  let certs = await getFirebasePublicCerts(false);
+  let certPem = certs?.[header.kid];
+  if (!certPem) {
+    certs = await getFirebasePublicCerts(true);
+    certPem = certs?.[header.kid];
+  }
   if (!certPem) return null;
 
   const verifier = crypto.createVerify('RSA-SHA256');
@@ -863,6 +870,8 @@ export function getPublicStoreView(store, viewer = false) {
   if (isAdmin) {
     return {
       packages: store.packages,
+      deletedPackageIds: Array.isArray(store.deletedPackageIds) ? store.deletedPackageIds : [],
+      packagesUpdatedAtMs: Number(store.packagesUpdatedAtMs) || 0,
       orders: store.orders,
       deletedOrderIds: store.deletedOrderIds,
       users: Array.isArray(store.users) ? store.users.map(sanitizeUserForClient) : [],
@@ -900,6 +909,8 @@ export function getPublicStoreView(store, viewer = false) {
 
   return {
     packages: store.packages,
+    deletedPackageIds: Array.isArray(store.deletedPackageIds) ? store.deletedPackageIds : [],
+    packagesUpdatedAtMs: Number(store.packagesUpdatedAtMs) || 0,
     orders: [...ownOrders, ...feedOrders],
     deletedOrderIds: customerEmail ? store.deletedOrderIds : [],
     users: visibleUsers,

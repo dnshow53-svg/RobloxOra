@@ -8,6 +8,15 @@ export interface RobuxPackage {
   image: string;
   category?: string;
   originalPriceBdt?: number;
+  updatedAtMs?: number;
+}
+
+export interface AdminMutationResult {
+  ok: boolean;
+  cloudSynced: boolean;
+  serverSynced: boolean;
+  localOnly: boolean;
+  error?: string;
 }
 
 export interface PaymentOption {

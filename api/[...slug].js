@@ -132,6 +132,8 @@ const DEFAULT_STORE = {
       category: 'Robux',
     },
   ],
+  deletedPackageIds: [],
+  packagesUpdatedAtMs: 0,
   orders: [],
   deletedOrderIds: [],
   users: [],
@@ -242,6 +244,9 @@ function normalizeStoreObject(parsed) {
   const deletedOrderIds = Array.isArray(parsed.deletedOrderIds)
     ? parsed.deletedOrderIds.filter((id) => typeof id === 'string')
     : [];
+  const deletedPackageIds = Array.isArray(parsed.deletedPackageIds)
+    ? parsed.deletedPackageIds.filter((id) => typeof id === 'string')
+    : [];
   const normalized = {
     schemaVersion: typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1,
     packages:
@@ -249,6 +254,10 @@ function normalizeStoreObject(parsed) {
         ? parsed.packages.map((p) => ({
             ...p,
             priceBdt: Number(p.priceBdt) || 590,
+            updatedAtMs:
+              typeof p.updatedAtMs === 'number' && Number.isFinite(p.updatedAtMs)
+                ? p.updatedAtMs
+                : 0,
             image:
               typeof p.image === 'string' && p.image.trim()
                 ? p.image.trim()
@@ -261,6 +270,11 @@ function normalizeStoreObject(parsed) {
               : {}),
           }))
         : structuredClone(DEFAULT_STORE.packages),
+    deletedPackageIds,
+    packagesUpdatedAtMs:
+      typeof parsed.packagesUpdatedAtMs === 'number' && Number.isFinite(parsed.packagesUpdatedAtMs)
+        ? parsed.packagesUpdatedAtMs
+        : 0,
     deletedOrderIds,
     orders: Array.isArray(parsed.orders)
       ? parsed.orders
@@ -520,7 +534,7 @@ export default async function handler(req, res) {
     if (parts.length === 1 && method === 'POST') {
       const robux = Number(body.robux);
       const priceBdt = Number(body.priceBdt);
-      if (!robux || robux <= 0 || !priceBdt || priceBdt <= 0 || !body.id || !body.title) {
+      if (!Number.isFinite(robux) || robux < 0 || !Number.isFinite(priceBdt) || priceBdt <= 0 || !body.id || !body.title) {
         res.status(400).json({ error: 'Invalid package payload' });
         return;
       }
@@ -530,14 +544,19 @@ export default async function handler(req, res) {
         return;
       }
       const cleanImage = rawImg || '/src/assets/images/pkg_starter_vault_1795779453204.jpg';
+      const nowMs = Date.now();
       const pkg = {
         id: String(body.id).slice(0, 128),
-        robux,
+        robux: Math.min(1000000, Math.round(robux)),
         title: String(body.title).slice(0, 80),
         tierLabel: String(body.tierLabel || 'Custom Bundle').slice(0, 80),
         priceBdt,
         deliveryNote: String(body.deliveryNote || 'Group Payout').slice(0, 80),
         image: cleanImage,
+        updatedAtMs:
+          typeof body.updatedAtMs === 'number' && Number.isFinite(body.updatedAtMs) && body.updatedAtMs > 0
+            ? body.updatedAtMs
+            : nowMs,
         ...(typeof body.category === 'string' && body.category.trim()
           ? { category: body.category.trim().slice(0, 48) }
           : {}),
@@ -546,6 +565,8 @@ export default async function handler(req, res) {
           : {}),
       };
       store.packages = [...store.packages.filter((p) => p.id !== pkg.id), pkg];
+      store.deletedPackageIds = (store.deletedPackageIds || []).filter((pid) => pid !== pkg.id);
+      store.packagesUpdatedAtMs = nowMs;
       await writeStoreAsync(store);
       res.status(201).json(pkg);
       return;
@@ -564,6 +585,7 @@ export default async function handler(req, res) {
           return;
         }
         const defaultPkgImg = '/src/assets/images/pkg_starter_vault_1795779453204.jpg';
+        const nowMs = Date.now();
         const updated = {
           ...existing,
           robux:
@@ -587,6 +609,7 @@ export default async function handler(req, res) {
             typeof body.image === 'string'
               ? body.image.trim() || existing.image || defaultPkgImg
               : existing.image || defaultPkgImg,
+          updatedAtMs: nowMs,
           ...(typeof body.category === 'string' && body.category.trim()
             ? { category: body.category.trim().slice(0, 48) }
             : {}),
@@ -595,12 +618,16 @@ export default async function handler(req, res) {
             : {}),
         };
         store.packages = store.packages.map((p) => (p.id === id ? updated : p));
+        store.packagesUpdatedAtMs = nowMs;
         await writeStoreAsync(store);
         res.status(200).json(updated);
         return;
       }
       if (method === 'DELETE') {
+        const nowMs = Date.now();
         store.packages = store.packages.filter((p) => p.id !== id);
+        store.deletedPackageIds = Array.from(new Set([...(store.deletedPackageIds || []), id]));
+        store.packagesUpdatedAtMs = nowMs;
         await writeStoreAsync(store);
         res.status(200).json({ ok: true });
         return;
@@ -1464,13 +1491,46 @@ export default async function handler(req, res) {
           });
           return;
         }
-        const pkg = (store.packages || []).find((p) => p.id === String(body.packageId));
+        const persistenceMode = getPersistenceMode();
+        let pkg = (store.packages || []).find((p) => p.id === String(body.packageId));
+        if (!pkg && persistenceMode === 'ephemeral-tmp') {
+          const snap =
+            body.packageSnapshot && typeof body.packageSnapshot === 'object'
+              ? body.packageSnapshot
+              : null;
+          const snapRobux = Number(snap?.robuxAmount);
+          const snapPrice = Number(snap?.priceBdt);
+          const snapTitle = String(snap?.packageTitle || '').trim().slice(0, 80);
+          if (
+            snap &&
+            snapTitle &&
+            Number.isFinite(snapRobux) &&
+            snapRobux > 0 &&
+            snapRobux <= 10000000 &&
+            Number.isFinite(snapPrice) &&
+            snapPrice > 0 &&
+            snapPrice <= 10000000
+          ) {
+            pkg = {
+              id: String(body.packageId).slice(0, 128),
+              robux: Math.round(snapRobux),
+              title: snapTitle,
+              tierLabel: 'Cloud Package',
+              priceBdt: Math.round(snapPrice),
+              deliveryNote: 'Group Payout',
+              image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+            };
+            store.packages = [...(store.packages || []), pkg];
+          }
+        }
         if (!pkg) {
           res.status(400).json({ error: 'Selected Robux package does not exist.' });
           return;
         }
         const liveAvailable = store.groupSettings.availableRobux ?? 25400;
-        if (!adminAuthed && (liveAvailable <= 0 || pkg.robux > liveAvailable)) {
+        const skipStaleEphemeralStockCheck =
+          persistenceMode === 'ephemeral-tmp' && (Number(store.groupSettings.updatedAtMs) || 0) === 0;
+        if (!adminAuthed && !skipStaleEphemeralStockCheck && (liveAvailable <= 0 || pkg.robux > liveAvailable)) {
           res.status(409).json({
             error:
               liveAvailable <= 0
@@ -1479,10 +1539,15 @@ export default async function handler(req, res) {
           });
           return;
         }
-        const existingWaiting = body.existingWaitingOrderId
+        const rawWaitId =
+          typeof body.existingWaitingOrderId === 'string' &&
+          /^[a-zA-Z0-9_\-]{1,128}$/.test(body.existingWaitingOrderId.trim())
+            ? body.existingWaitingOrderId.trim()
+            : '';
+        const existingWaiting = rawWaitId
           ? store.orders.find(
               (o) =>
-                o.id === body.existingWaitingOrderId &&
+                o.id === rawWaitId &&
                 o.status === 'Waiting' &&
                 o.userEmail.toLowerCase() === userEmail
             )
@@ -1528,7 +1593,7 @@ export default async function handler(req, res) {
             p.id === check.matchedPayment.id ? { ...p, usedByOrderId: orderNumber } : p
           );
         }
-        const orderId = existingWaiting ? existingWaiting.id : `ord-${Date.now()}`;
+        const orderId = existingWaiting ? existingWaiting.id : rawWaitId || `ord-${Date.now()}`;
         store.usedTrxIds[normalizedTrxId] = {
           trxId: normalizedTrxId,
           method: normalizedMethod,
@@ -1693,9 +1758,15 @@ export default async function handler(req, res) {
         res.status(400).json({ error: 'Missing Google authentication token.' });
         return;
       }
-      const payload = await verifyFirebaseGoogleIdToken(idToken).catch(() => null);
+      let payload = null;
+      try {
+        payload = await verifyFirebaseGoogleIdToken(idToken);
+      } catch {
+        res.status(503).json({ error: 'Google verification service is temporarily unreachable. Please try again.' });
+        return;
+      }
       if (!payload || !payload.email) {
-        res.status(401).json({ error: 'Invalid or expired Google Sign-In session.' });
+        res.status(401).json({ error: 'Invalid or expired Google Sign-In session. Please try again.' });
         return;
       }
       const cleanEmail = String(payload.email).trim().toLowerCase();

@@ -66,6 +66,9 @@ export function loadPackages(): RobuxPackage[] {
     ...(typeof pkg.originalPriceBdt === 'number' && pkg.originalPriceBdt > 0
       ? { originalPriceBdt: Number(pkg.originalPriceBdt) }
       : {}),
+    ...(typeof pkg.updatedAtMs === 'number' && Number.isFinite(pkg.updatedAtMs) && pkg.updatedAtMs > 0
+      ? { updatedAtMs: pkg.updatedAtMs }
+      : {}),
   }));
 }
 
@@ -286,10 +289,62 @@ export function markPackageIdDeleted(pkgId: string): void {
   safeWrite(DELETED_PACKAGE_IDS_KEY, Array.from(set));
 }
 
+export function markPackageIdsDeleted(pkgIds: string[]): void {
+  if (!pkgIds.length) return;
+  const set = loadDeletedPackageIds();
+  let changed = false;
+  for (const id of pkgIds) {
+    if (!set.has(id)) {
+      set.add(id);
+      changed = true;
+    }
+  }
+  if (changed) {
+    safeWrite(DELETED_PACKAGE_IDS_KEY, Array.from(set));
+  }
+}
+
 export function clearPackageIdDeleted(pkgId: string): void {
   const set = loadDeletedPackageIds();
   if (set.delete(pkgId)) {
     safeWrite(DELETED_PACKAGE_IDS_KEY, Array.from(set));
+  }
+}
+
+const DIRTY_PACKAGE_IDS_KEY = 'robuxora_dirty_pkg_ids_v1';
+const DIRTY_GROUP_SETTINGS_KEY = 'robuxora_dirty_group_v1';
+
+export function loadDirtyPackageIds(): Set<string> {
+  const arr = safeRead<string[]>(DIRTY_PACKAGE_IDS_KEY, []);
+  return new Set(Array.isArray(arr) ? arr : []);
+}
+
+export function markPackageIdDirty(pkgId: string): void {
+  const set = loadDirtyPackageIds();
+  set.add(pkgId);
+  safeWrite(DIRTY_PACKAGE_IDS_KEY, Array.from(set));
+}
+
+export function clearPackageIdDirty(pkgId: string): void {
+  const set = loadDirtyPackageIds();
+  if (set.delete(pkgId)) {
+    safeWrite(DIRTY_PACKAGE_IDS_KEY, Array.from(set));
+  }
+}
+
+export function isGroupSettingsDirty(): boolean {
+  return safeRead<boolean>(DIRTY_GROUP_SETTINGS_KEY, false) === true;
+}
+
+export function setGroupSettingsDirty(dirty: boolean): void {
+  if (dirty) {
+    safeWrite(DIRTY_GROUP_SETTINGS_KEY, true);
+  } else {
+    try {
+      window.localStorage.removeItem(DIRTY_GROUP_SETTINGS_KEY);
+    } catch {
+      // ignore
+    }
   }
 }
 

@@ -31,6 +31,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  AdminMutationResult,
   GroupSettings,
   OrderRecord,
   OrderStatus,
@@ -57,16 +58,18 @@ interface AdminDashboardProps {
   groupSettings: GroupSettings;
   isCloudConnected: boolean;
   connectedCloudEmail: string | null;
+  cloudConnectError?: string | null;
   isSyncingCloud: boolean;
   persistenceMode?: 'redis' | 'ephemeral-tmp' | 'local-disk' | null;
   onConnectCloud: (forceSelect?: boolean) => void;
+  onDismissCloudError?: () => void;
   onSyncCloudNow: () => void;
   onSignOut: () => void;
-  onAddPackage: (pkg: RobuxPackage) => Promise<void> | void;
-  onUpdatePackage: (pkg: RobuxPackage) => Promise<void> | void;
-  onDeletePackage: (id: string) => Promise<void> | void;
-  onUpdateOrderStatus: (orderId: string, status: OrderStatus) => Promise<void> | void;
-  onUnlockOrderTimer: (orderId: string) => void;
+  onAddPackage: (pkg: RobuxPackage) => Promise<AdminMutationResult> | void;
+  onUpdatePackage: (pkg: RobuxPackage) => Promise<AdminMutationResult> | void;
+  onDeletePackage: (id: string) => Promise<AdminMutationResult> | void;
+  onUpdateOrderStatus: (orderId: string, status: OrderStatus) => Promise<AdminMutationResult> | void;
+  onUnlockOrderTimer: (orderId: string) => Promise<AdminMutationResult> | void;
   onDeleteOrder: (orderId: string) => void;
   onAddVerifiedPayment: (payload: {
     method: 'Nagad' | 'Rocket' | 'bKash';
@@ -76,7 +79,7 @@ interface AdminDashboardProps {
   }) => Promise<{ ok: boolean; error?: string; autoApprovedOrder?: string | null }>;
   onDeleteVerifiedPayment: (id: string) => void;
   onRefreshOrders: () => void;
-  onSaveGroupSettings: (settings: GroupSettings) => Promise<void> | void;
+  onSaveGroupSettings: (settings: GroupSettings) => Promise<AdminMutationResult> | void;
 }
 
 type AdminTab = 'overview' | 'packages' | 'orders' | 'payments' | 'group';
@@ -212,9 +215,11 @@ export function AdminDashboard({
   groupSettings,
   isCloudConnected,
   connectedCloudEmail,
+  cloudConnectError = null,
   isSyncingCloud,
   persistenceMode = null,
   onConnectCloud,
+  onDismissCloudError,
   onSyncCloudNow,
   onSignOut,
   onAddPackage,
@@ -237,7 +242,9 @@ export function AdminDashboard({
   const [orderFilter, setOrderFilter] = useState<'All' | OrderStatus>('All');
   const [orderSearch, setOrderSearch] = useState('');
   const [orderNotice, setOrderNotice] = useState<string | null>(null);
+  const [orderWarningLocalOnly, setOrderWarningLocalOnly] = useState(false);
   const [pkgNotice, setPkgNotice] = useState<string | null>(null);
+  const [pkgWarningLocalOnly, setPkgWarningLocalOnly] = useState(false);
   const [pkgError, setPkgError] = useState<string | null>(null);
   const [productCategory, setProductCategory] = useState('Robux');
   const [productCustomTitle, setProductCustomTitle] = useState('');
@@ -295,8 +302,10 @@ export function AdminDashboard({
   );
   const [isSavingLiveRobux, setIsSavingLiveRobux] = useState(false);
   const [liveRobuxNotice, setLiveRobuxNotice] = useState<string | null>(null);
+  const [liveRobuxWarningLocalOnly, setLiveRobuxWarningLocalOnly] = useState(false);
   const [liveRobuxError, setLiveRobuxError] = useState<string | null>(null);
   const [groupSavedNotice, setGroupSavedNotice] = useState(false);
+  const [groupWarningLocalOnly, setGroupWarningLocalOnly] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [brokenAvatarUrls, setBrokenAvatarUrls] = useState<Set<string>>(() => new Set());
 
@@ -560,8 +569,17 @@ export function AdminDashboard({
   };
 
   const handleOrderStatusClick = async (order: OrderRecord, status: OrderStatus) => {
-    await onUpdateOrderStatus(order.id, status);
-    setOrderNotice(`Order ${order.orderNumber} marked ${status}.`);
+    const res = await onUpdateOrderStatus(order.id, status);
+    if (res && res.error) {
+      setOrderWarningLocalOnly(true);
+      setOrderNotice(`Order ${order.orderNumber} marked ${status} locally, but Cloud sync failed: ${res.error}`);
+    } else if (res && res.localOnly) {
+      setOrderWarningLocalOnly(true);
+      setOrderNotice(`Order ${order.orderNumber} marked ${status} on this device only — Connect Cloud Database so the customer device updates.`);
+    } else {
+      setOrderWarningLocalOnly(false);
+      setOrderNotice(`Order ${order.orderNumber} marked ${status}.`);
+    }
   };
 
   useEffect(() => {
@@ -650,7 +668,7 @@ export function AdminDashboard({
       category: cat,
     };
 
-    await onAddPackage(newPkg);
+    const res = await onAddPackage(newPkg);
     setProductCategory('Robux');
     setProductCustomTitle('');
     setRobuxAmount('');
@@ -661,11 +679,22 @@ export function AdminDashboard({
     if (addPhotoInputRef.current) {
       addPhotoInputRef.current.value = '';
     }
-    setPkgNotice(
-      isCloudConnected
-        ? `"${newPkg.title}" saved permanently to Cloud Database & Storefront.`
-        : `"${newPkg.title}" added to Storefront.`
-    );
+    if (res && res.error) {
+      setPkgWarningLocalOnly(true);
+      setPkgNotice(`"${newPkg.title}" saved on this device, but Cloud sync failed: ${res.error}`);
+    } else if (res && res.localOnly) {
+      setPkgWarningLocalOnly(true);
+      setPkgNotice(
+        `"${newPkg.title}" saved on this device ONLY — other phones/devices will NOT see it until you click Connect Cloud Database above.`
+      );
+    } else {
+      setPkgWarningLocalOnly(false);
+      setPkgNotice(
+        isCloudConnected
+          ? `"${newPkg.title}" saved permanently to Cloud Database & live on all devices.`
+          : `"${newPkg.title}" added to Storefront.`
+      );
+    }
   };
 
   const startEditingPackage = (pkg: RobuxPackage) => {
@@ -692,7 +721,7 @@ export function AdminDashboard({
         : pkg.robux;
     setPkgError(null);
     const nextTitle = editTitle.trim() || pkg.title;
-    await onUpdatePackage({
+    const res = await onUpdatePackage({
       ...pkg,
       robux: nextRobux,
       title: nextTitle,
@@ -702,7 +731,18 @@ export function AdminDashboard({
       image: sanitizeImage(editImage),
     });
     setEditingPkgId(null);
-    setPkgNotice(`Updated "${nextTitle}" (৳${bdt} BDT).`);
+    if (res && res.error) {
+      setPkgWarningLocalOnly(true);
+      setPkgNotice(`Updated "${nextTitle}" locally, but Cloud sync failed: ${res.error}`);
+    } else if (res && res.localOnly) {
+      setPkgWarningLocalOnly(true);
+      setPkgNotice(
+        `Updated "${nextTitle}" (৳${bdt} BDT) on this device ONLY — Connect Cloud Database above so other devices see this price.`
+      );
+    } else {
+      setPkgWarningLocalOnly(false);
+      setPkgNotice(`Updated "${nextTitle}" (৳${bdt} BDT) across Storefront.`);
+    }
   };
 
   const handleGroupSubmit = async (e: FormEvent) => {
@@ -715,13 +755,14 @@ export function AdminDashboard({
     if (!parsedId || parsedId <= 0 || !cleanUrl) return;
     const nextRobux = isNaN(parsedRobux) ? 25400 : Math.max(0, Math.round(parsedRobux));
     const restockTimestamp = Date.now() + daysNum * 86400000 + hoursNum * 3600000;
-    await onSaveGroupSettings({
+    const res = await onSaveGroupSettings({
       groupId: parsedId,
       groupUrl: cleanUrl,
       availableRobux: nextRobux,
       restockTimestamp,
     });
     setLiveRobuxInput(String(nextRobux));
+    setGroupWarningLocalOnly(Boolean(res && (res.localOnly || res.error)));
     setGroupSavedNotice(true);
   };
 
@@ -750,16 +791,27 @@ export function AdminDashboard({
     const restockTimestamp = Date.now() + daysNum * 86400000 + hoursNum * 3600000;
     setIsSavingLiveRobux(true);
     try {
-      await onSaveGroupSettings({
+      const res = await onSaveGroupSettings({
         ...groupSettings,
         availableRobux: nextRobux,
         restockTimestamp,
       });
       setLiveRobuxInput(String(nextRobux));
       setEditAvailableRobux(String(nextRobux));
-      setLiveRobuxNotice(
-        `Live storefront stock updated to ${nextRobux.toLocaleString()} Robux Available (${daysNum}d ${hoursNum}h restock timer).`
-      );
+      if (res && res.error) {
+        setLiveRobuxWarningLocalOnly(true);
+        setLiveRobuxNotice(`Saved ${nextRobux.toLocaleString()} Robux locally, but Cloud sync failed: ${res.error}`);
+      } else if (res && res.localOnly) {
+        setLiveRobuxWarningLocalOnly(true);
+        setLiveRobuxNotice(
+          `Stock set to ${nextRobux.toLocaleString()} Robux on this device ONLY — other devices still see old stock until you click Connect Cloud Database.`
+        );
+      } else {
+        setLiveRobuxWarningLocalOnly(false);
+        setLiveRobuxNotice(
+          `Live storefront stock updated to ${nextRobux.toLocaleString()} Robux Available (${daysNum}d ${hoursNum}h restock timer).`
+        );
+      }
     } finally {
       setIsSavingLiveRobux(false);
     }
@@ -1066,70 +1118,103 @@ export function AdminDashboard({
               </form>
             </div>
 
-            {/* Cloud Sync Status Strip (Compact & Obsidian-Styled) */}
-            <div
-              className={`rounded-2xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-                isCloudConnected
-                  ? 'bg-[#121614] border-emerald-500/25'
-                  : 'bg-[#151018] border-[#C9A7BF]/25'
-              }`}
-            >
-              <div className="flex items-start sm:items-center gap-2.5 text-xs">
-                <Cloud
-                  className={`w-4 h-4 shrink-0 mt-0.5 sm:mt-0 ${
-                    isCloudConnected ? 'text-emerald-400' : 'text-[#C9A7BF]'
-                  }`}
-                  aria-hidden="true"
-                />
-                <div>
+            {/* Cloud Sync Status Strip */}
+            <div className="space-y-2.5">
+              <div
+                className={`rounded-2xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                  isCloudConnected
+                    ? 'bg-[#121614] border-emerald-500/25'
+                    : 'bg-amber-500/[0.08] border-amber-400/40'
+                }`}
+              >
+                <div className="flex items-start sm:items-center gap-2.5 text-xs">
                   {isCloudConnected ? (
-                    <div className="space-y-0.5">
-                      <p className="font-medium text-emerald-300">
-                        Cloud Database Connected (Firestore) — Robux Stock, Packages, Orders &amp; Google Sign-In sync live across Mobile, Laptop &amp; TV
-                      </p>
-                      {persistenceMode === 'ephemeral-tmp' && (
-                        <p className="text-[11px] text-zinc-400">
-                          Tip: Add <code className="text-zinc-200">UPSTASH_REDIS_REST_URL</code> &amp; <code className="text-zinc-200">UPSTASH_REDIS_REST_TOKEN</code> in Vercel to also sync Email/Password accounts across containers.
-                        </p>
-                      )}
-                    </div>
-                  ) : connectedCloudEmail ? (
-                    <p className="font-medium text-amber-300">
-                      Signed into Google as {connectedCloudEmail}. Switch to the store owner Google account to sync changes across Mobile, Laptop &amp; TV.
-                    </p>
+                    <Cloud
+                      className="w-4 h-4 shrink-0 mt-0.5 sm:mt-0 text-emerald-400"
+                      aria-hidden="true"
+                    />
                   ) : (
-                    <p className="font-medium text-zinc-300">
-                      Click Connect Cloud Database so Robux Stock updates, Packages &amp; customer Orders sync across every Mobile, Laptop &amp; TV.
-                    </p>
+                    <AlertTriangle
+                      className="w-4 h-4 shrink-0 mt-0.5 sm:mt-0 text-amber-300"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <div>
+                    {isCloudConnected ? (
+                      <div className="space-y-0.5">
+                        <p className="font-medium text-emerald-300">
+                          Cloud Database Connected (Firestore) — Robux Stock, Packages, Orders &amp; Store Settings sync live to every phone, laptop &amp; TV
+                        </p>
+                        {persistenceMode === 'ephemeral-tmp' && (
+                          <p className="text-[11px] text-zinc-400">
+                            Tip: Add <code className="text-zinc-200">UPSTASH_REDIS_REST_URL</code> &amp; <code className="text-zinc-200">UPSTASH_REDIS_REST_TOKEN</code> in Vercel so Email/Password accounts also share the same server database across devices.
+                          </p>
+                        )}
+                      </div>
+                    ) : connectedCloudEmail ? (
+                      <p className="font-medium text-amber-200">
+                        Signed into Google as {connectedCloudEmail}, which cannot publish changes to other devices. Click Switch Google Account and choose the store owner Gmail.
+                      </p>
+                    ) : (
+                      <div className="space-y-0.5">
+                        <p className="font-semibold text-amber-200">
+                          Changes currently save on THIS device only — not visible on other phones!
+                        </p>
+                        <p className="text-[11px] text-amber-100/80">
+                          Click <strong>Connect Cloud Database</strong> (sign in with owner Google) so your Robux Stock, Packages &amp; Order edits publish live to every device.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {isCloudConnected ? (
+                    <button
+                      type="button"
+                      disabled={isSyncingCloud}
+                      onClick={onSyncCloudNow}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 px-3.5 py-1 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-60 transition-colors whitespace-nowrap"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${isSyncingCloud ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      {isSyncingCloud ? 'Syncing...' : 'Sync All to Cloud'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onConnectCloud(Boolean(connectedCloudEmail))}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-amber-400 px-3.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-300 transition-colors whitespace-nowrap"
+                    >
+                      <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+                      {connectedCloudEmail ? 'Switch Google Account' : 'Connect Cloud Database'}
+                    </button>
                   )}
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
-                {isCloudConnected ? (
-                  <button
-                    type="button"
-                    disabled={isSyncingCloud}
-                    onClick={onSyncCloudNow}
-                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 px-3.5 py-1 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-60 transition-colors whitespace-nowrap"
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 ${isSyncingCloud ? 'animate-spin' : ''}`}
-                      aria-hidden="true"
-                    />
-                    {isSyncingCloud ? 'Syncing...' : 'Sync All to Cloud'}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => onConnectCloud(Boolean(connectedCloudEmail))}
-                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-[#A67D9A] px-3.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-[#B88FA8] transition-colors whitespace-nowrap"
-                  >
-                    <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
-                    {connectedCloudEmail ? 'Switch Google Account' : 'Connect Cloud Database'}
-                  </button>
-                )}
-              </div>
+              {cloudConnectError && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-red-500/10 border border-red-500/35 px-4 py-2.5 flex items-start justify-between gap-3 text-xs text-red-200"
+                >
+                  <span className="inline-flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{cloudConnectError}</span>
+                  </span>
+                  {onDismissCloudError && (
+                    <button
+                      type="button"
+                      onClick={onDismissCloudError}
+                      className="text-[11px] text-red-200/80 hover:text-white shrink-0"
+                    >
+                      Dismiss
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* TAB: OVERVIEW (Same-to-Same Reference Bento + Performance Chart) */}
@@ -1581,19 +1666,38 @@ export function AdminDashboard({
                 {pkgNotice && (
                   <div
                     role="status"
-                    className="flex items-center justify-between gap-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-4 py-2.5 text-xs font-medium text-emerald-300"
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs font-medium ${
+                      pkgWarningLocalOnly
+                        ? 'bg-amber-500/10 border-amber-400/40 text-amber-200'
+                        : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    }`}
                   >
                     <span className="inline-flex items-center gap-2">
-                      <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      {pkgWarningLocalOnly ? (
+                        <AlertTriangle className="w-4 h-4 shrink-0 text-amber-300" aria-hidden="true" />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      )}
                       {pkgNotice}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setPkgNotice(null)}
-                      className="text-emerald-200/80 hover:text-white text-[11px]"
-                    >
-                      Dismiss
-                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {pkgWarningLocalOnly && !isCloudConnected && (
+                        <button
+                          type="button"
+                          onClick={() => onConnectCloud(Boolean(connectedCloudEmail))}
+                          className="rounded-full bg-amber-400 px-3 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-300"
+                        >
+                          Connect Cloud Database
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setPkgNotice(null)}
+                        className="text-zinc-300/80 hover:text-white text-[11px]"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -1824,9 +1928,17 @@ export function AdminDashboard({
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      void onDeletePackage(pkg.id);
-                                      setPkgNotice(`Deleted "${pkg.title}" from storefront.`);
+                                    onClick={async () => {
+                                      const res = await onDeletePackage(pkg.id);
+                                      if (res && res.localOnly) {
+                                        setPkgWarningLocalOnly(true);
+                                        setPkgNotice(
+                                          `Deleted "${pkg.title}" on this device ONLY — Connect Cloud Database above so other devices update too.`
+                                        );
+                                      } else {
+                                        setPkgWarningLocalOnly(false);
+                                        setPkgNotice(`Deleted "${pkg.title}" from storefront.`);
+                                      }
                                     }}
                                     className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-red-500/10 border border-red-500/30 px-3.5 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/20 transition-colors whitespace-nowrap"
                                   >
@@ -1987,17 +2099,65 @@ export function AdminDashboard({
                 </div>
 
                 {orderNotice && (
-                  <div className="flex items-center justify-between gap-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-3.5 py-2.5 text-xs font-medium text-emerald-300">
+                  <div
+                    className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
+                      orderWarningLocalOnly
+                        ? 'bg-amber-500/10 border-amber-400/40 text-amber-200'
+                        : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    }`}
+                  >
                     <span className="inline-flex items-center gap-2 min-w-0">
-                      <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      <span className="truncate">{orderNotice}</span>
+                      {orderWarningLocalOnly ? (
+                        <AlertTriangle className="w-4 h-4 shrink-0 text-amber-300" aria-hidden="true" />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>{orderNotice}</span>
                     </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {orderWarningLocalOnly && !isCloudConnected && (
+                        <button
+                          type="button"
+                          onClick={() => onConnectCloud(Boolean(connectedCloudEmail))}
+                          className="rounded-full bg-amber-400 px-3 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-300"
+                        >
+                          Connect Cloud Database
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setOrderNotice(null)}
+                        className="text-zinc-300/80 hover:text-white text-[11px] shrink-0"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {!isCloudConnected && (
+                  <div
+                    role="status"
+                    className="rounded-xl bg-amber-500/[0.09] border border-amber-400/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-200"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
+                      <div>
+                        <p className="font-semibold text-amber-100">
+                          Connect Cloud Database to see live orders from customer devices
+                        </p>
+                        <p className="text-[11px] text-amber-100/80 mt-0.5">
+                          Right now this panel only reads local storage. Sign in with the owner Google account via Connect Cloud Database to pull orders placed from other phones &amp; browsers.
+                        </p>
+                      </div>
+                    </div>
                     <button
                       type="button"
-                      onClick={() => setOrderNotice(null)}
-                      className="text-emerald-200/80 hover:text-white text-[11px] shrink-0"
+                      onClick={() => onConnectCloud(Boolean(connectedCloudEmail))}
+                      className="inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-full bg-amber-400 px-3.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-300 transition-colors whitespace-nowrap shrink-0"
                     >
-                      Dismiss
+                      <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+                      {connectedCloudEmail ? 'Switch Google Account' : 'Connect Cloud Database'}
                     </button>
                   </div>
                 )}
@@ -2030,10 +2190,12 @@ export function AdminDashboard({
                 )}
 
                 {normalizedOrders.length === 0 ? (
-                  <div className="rounded-xl bg-[#17131D] border border-white/[0.07] p-6 text-sm text-zinc-400 space-y-1">
+                  <div className="rounded-xl bg-[#17131D] border border-white/[0.07] p-6 text-sm text-zinc-400 space-y-2">
                     <p className="font-medium text-zinc-200">No waiting customers or orders yet.</p>
                     <p className="text-xs text-zinc-500">
-                      As soon as any signed-in customer verifies their Roblox membership and starts the 15-day timer (or submits payment), all of their details appear here automatically.
+                      {isCloudConnected
+                        ? 'As soon as any signed-in customer verifies their Roblox membership or submits payment from any device, all of their details appear here automatically.'
+                        : 'Connect Cloud Database above using your store owner Google account so orders placed by customers on other phones sync here automatically.'}
                     </p>
                   </div>
                 ) : filteredOrders.length === 0 ? (
@@ -2195,10 +2357,13 @@ export function AdminDashboard({
                                 order.unlockAtMs > nowMs && (
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      onUnlockOrderTimer(order.id);
+                                    onClick={async () => {
+                                      const res = await onUnlockOrderTimer(order.id);
+                                      setOrderWarningLocalOnly(Boolean(res && res.localOnly));
                                       setOrderNotice(
-                                        `Timer completed for ${order.robloxUsername || order.userName} (${order.orderNumber}) — payment unlocked.`
+                                        res && res.localOnly
+                                          ? `Timer unlocked locally for ${order.robloxUsername || order.userName} (${order.orderNumber}) — Connect Cloud Database to push to customer.`
+                                          : `Timer completed for ${order.robloxUsername || order.userName} (${order.orderNumber}) — payment unlocked.`
                                       );
                                     }}
                                     className="col-span-2 min-h-[36px] inline-flex items-center justify-center gap-1.5 rounded-full bg-[#A67D9A]/20 border border-[#C9A7BF]/45 px-2.5 py-1.5 text-xs font-semibold text-[#E6C7DC] hover:bg-[#A67D9A]/30"
@@ -2404,10 +2569,13 @@ export function AdminDashboard({
                                       order.unlockAtMs > nowMs && (
                                         <button
                                           type="button"
-                                          onClick={() => {
-                                            onUnlockOrderTimer(order.id);
+                                          onClick={async () => {
+                                            const res = await onUnlockOrderTimer(order.id);
+                                            setOrderWarningLocalOnly(Boolean(res && res.localOnly));
                                             setOrderNotice(
-                                              `Timer completed for ${order.robloxUsername || order.userName} (${order.orderNumber}) — payment unlocked.`
+                                              res && res.localOnly
+                                                ? `Timer unlocked locally for ${order.robloxUsername || order.userName} (${order.orderNumber}) — Connect Cloud Database to push to customer.`
+                                                : `Timer completed for ${order.robloxUsername || order.userName} (${order.orderNumber}) — payment unlocked.`
                                             );
                                           }}
                                           className="inline-flex items-center gap-1 rounded-full bg-[#A67D9A]/20 border border-[#C9A7BF]/45 px-2.5 py-1 text-xs font-semibold text-[#E6C7DC] hover:bg-[#A67D9A]/30 transition-colors"
@@ -2952,19 +3120,38 @@ export function AdminDashboard({
                     {liveRobuxNotice && (
                       <div
                         role="status"
-                        className="flex items-center justify-between gap-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-3.5 py-2 text-xs font-medium text-emerald-300"
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium ${
+                          liveRobuxWarningLocalOnly
+                            ? 'bg-amber-500/10 border-amber-400/40 text-amber-200'
+                            : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                        }`}
                       >
                         <span className="inline-flex items-center gap-2">
-                          <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                          {liveRobuxWarningLocalOnly ? (
+                            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-300" aria-hidden="true" />
+                          ) : (
+                            <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                          )}
                           {liveRobuxNotice}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => setLiveRobuxNotice(null)}
-                          className="text-emerald-200/80 hover:text-white text-[11px]"
-                        >
-                          Dismiss
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {liveRobuxWarningLocalOnly && !isCloudConnected && (
+                            <button
+                              type="button"
+                              onClick={() => onConnectCloud(Boolean(connectedCloudEmail))}
+                              className="rounded-full bg-amber-400 px-3 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-300"
+                            >
+                              Connect Cloud Database
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setLiveRobuxNotice(null)}
+                            className="text-zinc-300/80 hover:text-white text-[11px]"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
                       </div>
                     )}
 
@@ -3098,11 +3285,34 @@ export function AdminDashboard({
                   </div>
 
                   {groupSavedNotice && (
-                    <div className="flex items-center gap-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-3.5 py-2.5 text-xs font-medium text-emerald-300">
-                      <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      <span>
-                        Group settings saved! Real-time verification now checks Group ID {editGroupId}.
+                    <div
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
+                        groupWarningLocalOnly
+                          ? 'bg-amber-500/10 border-amber-400/40 text-amber-200'
+                          : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        {groupWarningLocalOnly ? (
+                          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-300" aria-hidden="true" />
+                        ) : (
+                          <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        )}
+                        <span>
+                          {groupWarningLocalOnly
+                            ? `Saved on this device ONLY (Group ID ${editGroupId}) — other devices will NOT see changes until you Connect Cloud Database.`
+                            : `Group settings saved across Storefront! Real-time verification now checks Group ID ${editGroupId}.`}
+                        </span>
                       </span>
+                      {groupWarningLocalOnly && !isCloudConnected && (
+                        <button
+                          type="button"
+                          onClick={() => onConnectCloud(Boolean(connectedCloudEmail))}
+                          className="rounded-full bg-amber-400 px-3 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-300"
+                        >
+                          Connect Cloud Database
+                        </button>
+                      )}
                     </div>
                   )}
 

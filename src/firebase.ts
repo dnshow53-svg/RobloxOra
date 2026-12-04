@@ -3,8 +3,10 @@ import {
   GoogleAuthProvider,
   User,
   getAuth,
+  getRedirectResult,
   onAuthStateChanged,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
 } from 'firebase/auth';
 import {
@@ -136,23 +138,91 @@ export interface PublicFeedItem {
   createdAtIso: string;
 }
 
+const GOOGLE_AUTH_INTENT_KEY = 'robuxora_google_auth_intent';
+const GOOGLE_PENDING_CHECKOUT_KEY = 'robuxora_google_pending_checkout';
+
+export type GoogleAuthIntent = 'customer' | 'admin';
+
+function saveGoogleAuthIntent(intent: GoogleAuthIntent, pendingCheckout = false) {
+  try {
+    sessionStorage.setItem(GOOGLE_AUTH_INTENT_KEY, intent);
+    if (pendingCheckout) {
+      sessionStorage.setItem(GOOGLE_PENDING_CHECKOUT_KEY, '1');
+    } else {
+      sessionStorage.removeItem(GOOGLE_PENDING_CHECKOUT_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function consumeGoogleAuthIntent(): {
+  intent: GoogleAuthIntent | null;
+  pendingCheckout: boolean;
+} {
+  try {
+    const rawIntent = sessionStorage.getItem(GOOGLE_AUTH_INTENT_KEY);
+    const pendingCheckout = sessionStorage.getItem(GOOGLE_PENDING_CHECKOUT_KEY) === '1';
+    sessionStorage.removeItem(GOOGLE_AUTH_INTENT_KEY);
+    sessionStorage.removeItem(GOOGLE_PENDING_CHECKOUT_KEY);
+    const intent: GoogleAuthIntent | null =
+      rawIntent === 'customer' || rawIntent === 'admin' ? rawIntent : null;
+    return { intent, pendingCheckout };
+  } catch {
+    return { intent: null, pendingCheckout: false };
+  }
+}
+
+async function ensureUserProfileSafe(user: User): Promise<boolean> {
+  try {
+    return await ensureUserProfile(user);
+  } catch (err) {
+    console.warn('Non-fatal Firestore user profile sync warning:', err);
+    return false;
+  }
+}
+
 export async function signInWithGoogleAccount(): Promise<User> {
   const credential = await signInWithPopup(auth, googleProvider);
-  await ensureUserProfile(credential.user);
+  await ensureUserProfileSafe(credential.user);
   return credential.user;
 }
 
-export async function signInCustomerWithGoogle(): Promise<{
+export async function signInCustomerWithGoogle(
+  pendingCheckout = false
+): Promise<{
   user: User;
   isReturningCloudUser: boolean;
 }> {
   googleProvider.setCustomParameters({ prompt: 'select_account' });
-  const credential = await signInWithPopup(auth, googleProvider);
-  const createdNewProfile = await ensureUserProfile(credential.user);
-  return {
-    user: credential.user,
-    isReturningCloudUser: !createdNewProfile,
-  };
+  saveGoogleAuthIntent('customer', pendingCheckout);
+  try {
+    const credential = await signInWithPopup(auth, googleProvider);
+    consumeGoogleAuthIntent();
+    const createdNewProfile = await ensureUserProfileSafe(credential.user);
+    return {
+      user: credential.user,
+      isReturningCloudUser: !createdNewProfile,
+    };
+  } catch (error: unknown) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code || '')
+        : '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment'
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      const redirectErr = new Error('Redirecting to Google Sign-In...') as Error & {
+        code?: string;
+      };
+      redirectErr.code = 'auth/redirect-initiated';
+      throw redirectErr;
+    }
+    consumeGoogleAuthIntent();
+    throw error;
+  }
 }
 
 export async function signOutAccount(): Promise<void> {
@@ -359,15 +429,64 @@ export function subscribeFirebaseAuth(callback: (user: User | null) => void) {
   return onAuthStateChanged(auth, callback);
 }
 
+export async function completeGoogleRedirectResult(): Promise<{
+  user: User;
+  intent: GoogleAuthIntent | null;
+  isReturningCloudUser: boolean;
+  pendingCheckout: boolean;
+} | null> {
+  try {
+    const result = await getRedirectResult(auth);
+    const { intent, pendingCheckout } = consumeGoogleAuthIntent();
+    if (result?.user) {
+      const createdNewProfile = await ensureUserProfileSafe(result.user);
+      return {
+        user: result.user,
+        intent,
+        isReturningCloudUser: !createdNewProfile,
+        pendingCheckout,
+      };
+    }
+    return null;
+  } catch (error) {
+    consumeGoogleAuthIntent();
+    console.warn('Google redirect completion check:', error);
+    return null;
+  }
+}
+
+export async function completeAdminGoogleRedirect(): Promise<User | null> {
+  const res = await completeGoogleRedirectResult();
+  return res?.user ?? null;
+}
+
 export async function signInAdminWithGoogle(forceSelect = false): Promise<User> {
   if (forceSelect) {
     googleProvider.setCustomParameters({ prompt: 'select_account' });
   } else {
     googleProvider.setCustomParameters({});
   }
-  const credential = await signInWithPopup(auth, googleProvider);
-  await ensureUserProfile(credential.user);
-  return credential.user;
+  saveGoogleAuthIntent('admin', false);
+  try {
+    const credential = await signInWithPopup(auth, googleProvider);
+    consumeGoogleAuthIntent();
+    await ensureUserProfileSafe(credential.user);
+    return credential.user;
+  } catch (error: unknown) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code || '')
+        : '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment'
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      throw error;
+    }
+    consumeGoogleAuthIntent();
+    throw error;
+  }
 }
 
 function sanitizeDocId(rawId: string): string {
@@ -389,6 +508,7 @@ export function subscribeStorePackages(
       const items: RobuxPackage[] = snapshot.docs
         .map((docSnap) => {
           const d = docSnap.data();
+          const ts = d.updatedAt as { toMillis?: () => number } | null;
           return {
             id: String(d.id || docSnap.id),
             robux: Number(d.robux || 0),
@@ -400,6 +520,12 @@ export function subscribeStorePackages(
               typeof d.image === 'string' && d.image.trim()
                 ? d.image.trim()
                 : '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+            updatedAtMs:
+              ts && typeof ts.toMillis === 'function'
+                ? ts.toMillis()
+                : snapshot.metadata.hasPendingWrites
+                ? Date.now()
+                : 1,
             ...(typeof d.category === 'string' && d.category.trim()
               ? { category: d.category.trim() }
               : {}),
@@ -432,6 +558,7 @@ export async function fetchStorePackagesFromServer(): Promise<RobuxPackage[]> {
     return snapshot.docs
       .map((docSnap) => {
         const d = docSnap.data();
+        const ts = d.updatedAt as { toMillis?: () => number } | null;
         return {
           id: String(d.id || docSnap.id),
           robux: Number(d.robux || 0),
@@ -443,6 +570,7 @@ export async function fetchStorePackagesFromServer(): Promise<RobuxPackage[]> {
             typeof d.image === 'string' && d.image.trim()
               ? d.image.trim()
               : '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+          updatedAtMs: ts && typeof ts.toMillis === 'function' ? ts.toMillis() : 1,
           ...(typeof d.category === 'string' && d.category.trim()
             ? { category: d.category.trim() }
             : {}),
@@ -604,15 +732,14 @@ export async function saveStoreGroupSettings(
     groupId: Math.max(1, Number(settings.groupId) || 1),
     groupUrl: String(settings.groupUrl || '').trim().slice(0, 500),
     availableRobux: Math.max(0, Math.min(1000000000, Math.round(Number(settings.availableRobux ?? 25400) || 0))),
+    restockTimestamp:
+      typeof settings.restockTimestamp === 'number' &&
+      Number.isFinite(settings.restockTimestamp) &&
+      settings.restockTimestamp >= 0
+        ? Math.round(settings.restockTimestamp)
+        : 0,
     updatedAt: serverTimestamp(),
   };
-  if (
-    typeof settings.restockTimestamp === 'number' &&
-    Number.isFinite(settings.restockTimestamp) &&
-    settings.restockTimestamp >= 0
-  ) {
-    payload.restockTimestamp = Math.round(settings.restockTimestamp);
-  }
 
   try {
     const snap = await getDoc(ref);
@@ -858,17 +985,12 @@ export async function upsertStoreOrder(
   options?: { isAdminMode?: boolean; mode?: 'create' | 'update' }
 ): Promise<void> {
   const isAdminMode = options?.isAdminMode ?? true;
-  if (!isAdminMode) {
-    if (
-      (order.status !== 'Waiting' &&
-        order.status !== 'Pending' &&
-        order.status !== 'Cancelled') ||
-      Boolean(order.paymentVerified) ||
-      Boolean(order.paymentFlag)
-    ) {
-      return;
-    }
-  }
+  // Security rules restrict customer writes to Waiting / Pending / Cancelled with paymentVerified=false and paymentFlag=''
+  const effectiveStatus: OrderRecord['status'] = !isAdminMode
+    ? order.status === 'Waiting' || order.status === 'Cancelled'
+      ? order.status
+      : 'Pending'
+    : order.status;
 
   const safeId = sanitizeDocId(order.id);
   const path = `storeOrders/${safeId}`;
@@ -895,7 +1017,7 @@ export async function upsertStoreOrder(
       .toUpperCase()
       .slice(0, 32),
     senderPhone: String(order.senderPhone || '').trim().slice(0, 24),
-    status: order.status,
+    status: effectiveStatus,
     updatedAt: serverTimestamp(),
   };
 
@@ -943,8 +1065,16 @@ export async function upsertStoreOrder(
         try {
           await updateDoc(ref, customerMutableFields);
         } catch (err) {
+          const code =
+            typeof err === 'object' && err !== null && 'code' in err
+              ? String((err as { code?: unknown }).code || '')
+              : '';
           const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes('No document to update') || msg.includes('not-found')) {
+          if (
+            code === 'not-found' ||
+            msg.includes('No document to update') ||
+            msg.includes('not-found')
+          ) {
             await setDoc(ref, createPayload);
           } else {
             throw err;

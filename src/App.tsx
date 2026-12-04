@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
+  AdminMutationResult,
   CLICK_REQUIRED_ERROR,
   DEFAULT_ROBUX_PACKAGES,
   FIFTEEN_DAYS_SECONDS,
@@ -41,10 +42,13 @@ import {
 import {
   EMPTY_TIMER_STATE,
   clearPackageIdDeleted,
+  clearPackageIdDirty,
+  isGroupSettingsDirty,
   loadAdminToken,
   loadCustomerToken,
   loadDeletedPackageIds,
   loadDeletedOrderIds,
+  loadDirtyPackageIds,
   loadGroupSettings,
   loadOrders,
   loadPackages,
@@ -57,7 +61,9 @@ import {
   markOrderIdsDeleted,
   markOrderIdPushed,
   markPackageIdDeleted,
+  markPackageIdDirty,
   markPackageIdPushed,
+  markPackageIdsDeleted,
   saveAdminToken,
   saveCustomerToken,
   saveGroupSettings,
@@ -67,9 +73,11 @@ import {
   saveTimerState,
   saveUsers,
   scanLocalVerifiedTimers,
+  setGroupSettingsDirty,
 } from './utils/storage';
 import {
   PublicFeedItem,
+  completeGoogleRedirectResult,
   fetchStoreOrdersFromServer,
   fetchStorePackagesFromServer,
   fetchStoreSettingsFromServer,
@@ -132,6 +140,31 @@ function formatRelativeAgo(isoString: string): string {
   if (hrs < 24) return `${hrs} hr`;
   const days = Math.floor(hrs / 24);
   return `${days}d ago`;
+}
+
+const ORDER_STATUS_RANK: Record<OrderStatus, number> = {
+  Waiting: 1,
+  Pending: 2,
+  Approved: 3,
+  Cancelled: 3,
+  Completed: 4,
+};
+
+function pickFresherOrder(existingOrder: OrderRecord, candidateOrder: OrderRecord): OrderRecord {
+  const existingRank = ORDER_STATUS_RANK[existingOrder.status] ?? 0;
+  const candidateRank = ORDER_STATUS_RANK[candidateOrder.status] ?? 0;
+  if (candidateRank !== existingRank) {
+    return candidateRank > existingRank ? candidateOrder : existingOrder;
+  }
+  if (Boolean(candidateOrder.transactionId) !== Boolean(existingOrder.transactionId)) {
+    return candidateOrder.transactionId ? candidateOrder : existingOrder;
+  }
+  if (Boolean(candidateOrder.paymentVerified) !== Boolean(existingOrder.paymentVerified)) {
+    return candidateOrder.paymentVerified ? candidateOrder : existingOrder;
+  }
+  const existingTs = new Date(existingOrder.confirmedAt || existingOrder.createdAt).getTime() || 0;
+  const candidateTs = new Date(candidateOrder.confirmedAt || candidateOrder.createdAt).getTime() || 0;
+  return candidateTs > existingTs ? candidateOrder : existingOrder;
 }
 
 const FAQ_ITEMS = [
@@ -245,6 +278,7 @@ export default function App() {
 
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const [cloudConnectError, setCloudConnectError] = useState<string | null>(null);
   const [persistenceMode, setPersistenceMode] = useState<
     'redis' | 'ephemeral-tmp' | 'local-disk' | null
   >(null);
@@ -447,7 +481,11 @@ export default function App() {
   firebaseUserRef.current = firebaseUser;
   const publicFeedItemsRef = useRef<PublicFeedItem[]>([]);
   publicFeedItemsRef.current = publicFeedItems;
+  const persistenceModeRef = useRef<'redis' | 'ephemeral-tmp' | 'local-disk' | null>(persistenceMode);
+  persistenceModeRef.current = persistenceMode;
   const cloudPackagesCountRef = useRef(0);
+  const cloudPackagesMaxTsRef = useRef(0);
+  const serverPackagesUpdatedAtRef = useRef(0);
   const inFlightPackageIdsRef = useRef<Set<string>>(new Set());
   const inFlightDeletedPackageIdsRef = useRef<Set<string>>(new Set());
   const inFlightOrderIdsRef = useRef<Set<string>>(new Set());
@@ -456,6 +494,10 @@ export default function App() {
   const inFlightUserIdsRef = useRef<Set<string>>(new Set());
   const syncEpochRef = useRef(0);
   const cloudOrderIdsRef = useRef<Set<string>>(new Set());
+  const customerCloudOrderIdsRef = useRef<Set<string>>(new Set());
+  const handleUserSignInRef = useRef<
+    ((user: RegisteredUser, token: string, openCheckoutAfter?: boolean) => void) | null
+  >(null);
   const isSwitchingUsernameRef = useRef(false);
   const adminTokenRef = useRef<string | null>(null);
   adminTokenRef.current = adminToken;
@@ -1104,6 +1146,8 @@ export default function App() {
       if (!res.ok) return;
       const serverData = (await res.json()) as {
         packages?: RobuxPackage[];
+        deletedPackageIds?: string[];
+        packagesUpdatedAtMs?: number;
         orders?: OrderRecord[];
         deletedOrderIds?: string[];
         users?: RegisteredUser[];
@@ -1115,6 +1159,7 @@ export default function App() {
 
       if (serverData.persistenceMode) {
         setPersistenceMode(serverData.persistenceMode);
+        persistenceModeRef.current = serverData.persistenceMode;
       }
 
       if (Array.isArray(serverData.deletedOrderIds) && serverData.deletedOrderIds.length > 0) {
@@ -1362,25 +1407,40 @@ export default function App() {
       const latestLocalOrders =
         syncEpochRef.current !== startEpoch ? loadOrders() : localOrders;
       const byId = new Map<string, OrderRecord>();
-      for (const o of serverOrders) {
-        if (!latestDeletedIds.has(o.id) && !inFlightDeletedOrderIdsRef.current.has(o.id)) {
-          byId.set(o.id, o);
+      const mergeCandidate = (candidate: OrderRecord) => {
+        if (
+          latestDeletedIds.has(candidate.id) ||
+          inFlightDeletedOrderIdsRef.current.has(candidate.id)
+        ) {
+          return;
         }
+        const existing = byId.get(candidate.id);
+        byId.set(
+          candidate.id,
+          existing ? pickFresherOrder(existing, candidate) : candidate
+        );
+      };
+
+      for (const o of serverOrders) {
+        mergeCandidate(o);
       }
       for (const uo of unsentLocalOrders) {
-        if (!latestDeletedIds.has(uo.id) && !inFlightDeletedOrderIdsRef.current.has(uo.id)) {
-          byId.set(uo.id, uo);
-        }
+        mergeCandidate(uo);
       }
       for (const lo of latestLocalOrders) {
         if (
+          inFlightOrderIdsRef.current.has(lo.id) ||
+          syncEpochRef.current !== startEpoch ||
+          !byId.has(lo.id)
+        ) {
+          mergeCandidate(lo);
+        } else if (
           !latestDeletedIds.has(lo.id) &&
           !inFlightDeletedOrderIdsRef.current.has(lo.id) &&
-          (inFlightOrderIdsRef.current.has(lo.id) ||
-            syncEpochRef.current !== startEpoch ||
-            !byId.has(lo.id))
+          byId.has(lo.id)
         ) {
-          byId.set(lo.id, lo);
+          const currentMerged = byId.get(lo.id)!;
+          byId.set(lo.id, pickFresherOrder(lo, currentMerged));
         }
       }
       const sortedOrders = Array.from(byId.values()).sort(
@@ -1501,9 +1561,18 @@ export default function App() {
         }
       }
 
-      // Sync packages safely: NEVER overwrite custom local additions with reset server defaults!
+      // Sync packages safely with timestamp & dirty tracking (never resurrect deleted packages from cold device defaults)
       const defaultIds = new Set(DEFAULT_ROBUX_PACKAGES.map((p) => p.id));
-      const pushedPkgIds = loadPushedPackageIds();
+      const serverPkgsTs = Number(serverData.packagesUpdatedAtMs) || 0;
+      serverPackagesUpdatedAtRef.current = serverPkgsTs;
+      if (
+        serverPkgsTs > 0 &&
+        Array.isArray(serverData.deletedPackageIds) &&
+        serverData.deletedPackageIds.length > 0
+      ) {
+        markPackageIdsDeleted(serverData.deletedPackageIds);
+      }
+      const dirtyPkgIds = loadDirtyPackageIds();
       const deletedPkgIds = loadDeletedPackageIds();
       const localPackages = loadPackages();
       const serverPackagesRaw = Array.isArray(serverData.packages)
@@ -1532,7 +1601,7 @@ export default function App() {
         serverPkgMap.set(sp.id, sp);
       }
 
-      // Push any local custom/dirty packages that are missing on server (only when Admin is authenticated)
+      // Push genuinely dirty/edited or custom local packages that are newer or missing on server (Admin only)
       const packagesToPush =
         sessionRef.current?.role === 'admin' && adminTokenRef.current
           ? localPackages.filter((lp) => {
@@ -1540,10 +1609,9 @@ export default function App() {
                 return false;
               }
               const onServer = serverPkgMap.get(lp.id);
-              if (!onServer) {
-                return !pushedPkgIds.has(lp.id) || !defaultIds.has(lp.id);
-              }
-              return !pushedPkgIds.has(lp.id);
+              if (dirtyPkgIds.has(lp.id)) return true;
+              if (!onServer) return !defaultIds.has(lp.id);
+              return (lp.updatedAtMs ?? 0) > (onServer.updatedAtMs ?? 0);
             })
           : [];
 
@@ -1556,14 +1624,20 @@ export default function App() {
           });
           if (postRes.ok) {
             markPackageIdPushed(mp.id);
+            clearPackageIdDirty(mp.id);
           }
         } catch {
           // retry next sync
         }
       }
 
-      // Only update packages from Express when Firestore hasn't taken over as cloud catalog
-      if (cloudPackagesCountRef.current === 0) {
+      const currentPersistence = serverData.persistenceMode ?? persistenceModeRef.current;
+      const shouldAdoptServerPackages =
+        cloudPackagesCountRef.current === 0 ||
+        (currentPersistence !== 'ephemeral-tmp' &&
+          serverPkgsTs > cloudPackagesMaxTsRef.current);
+
+      if (shouldAdoptServerPackages) {
         const mergedPkgMap = new Map<string, RobuxPackage>();
         for (const sp of serverPackages) {
           mergedPkgMap.set(sp.id, sp);
@@ -1572,9 +1646,7 @@ export default function App() {
           if (
             !deletedPkgIds.has(lp.id) &&
             !inFlightDeletedPackageIdsRef.current.has(lp.id) &&
-            (!mergedPkgMap.has(lp.id) ||
-              inFlightPackageIdsRef.current.has(lp.id) ||
-              !pushedPkgIds.has(lp.id))
+            (dirtyPkgIds.has(lp.id) || inFlightPackageIdsRef.current.has(lp.id))
           ) {
             mergedPkgMap.set(lp.id, lp);
           }
@@ -1590,6 +1662,7 @@ export default function App() {
 
       if (
         !inFlightGroupSettingsRef.current &&
+        !isGroupSettingsDirty() &&
         serverData.groupSettings &&
         typeof serverData.groupSettings.groupId === 'number' &&
         serverData.groupSettings.groupUrl
@@ -1657,47 +1730,76 @@ export default function App() {
         fetchStoreOrdersFromServer().catch(() => [] as OrderRecord[]),
       ]);
 
-      // 1. Group Settings: adopt cloud settings if newer or if local device has default ts === 0
+      // 1. Group Settings: push dirty/newer local settings first; otherwise adopt cloud settings
       if (!inFlightGroupSettingsRef.current) {
         const localSettings = groupSettingsRef.current;
         const localTs = localSettings.updatedAtMs ?? 0;
         const cloudTs = cloudSettings?.updatedAtMs ?? 0;
-        if (cloudSettings && (localTs === 0 || cloudTs >= localTs)) {
+        const dirtyGroup = isGroupSettingsDirty();
+        if (dirtyGroup || !cloudSettings || localTs > cloudTs) {
+          await saveStoreGroupSettings(localSettings);
+          setGroupSettingsDirty(false);
+          cloudSettingsReceivedRef.current = true;
+          latestGroupSettingsTsRef.current = Math.max(localTs, Date.now());
+        } else if (cloudSettings && (localTs === 0 || cloudTs >= localTs)) {
           cloudSettingsReceivedRef.current = true;
           latestGroupSettingsTsRef.current = cloudTs;
           setGroupSettings(cloudSettings);
           saveGroupSettings(cloudSettings);
-        } else if (!cloudSettings || localTs > cloudTs) {
-          await saveStoreGroupSettings(localSettings);
         }
       }
 
-      // 2. Packages: adopt cloud catalog first if present; only push truly unsynced custom additions or empty catalog seed
+      // 2. Packages: push dirty/edited/deleted local changes to Cloud first; otherwise adopt Cloud catalog
       const deletedPkgIds = loadDeletedPackageIds();
+      const dirtyPkgIds = loadDirtyPackageIds();
       const pushedPkgIds = loadPushedPackageIds();
       const defaultPkgIds = new Set(DEFAULT_ROBUX_PACKAGES.map((p) => p.id));
 
       if (cloudPkgs.length > 0) {
-        cloudPackagesCountRef.current = cloudPkgs.length;
-        const mergedPkgMap = new Map<string, RobuxPackage>();
         for (const cp of cloudPkgs) {
-          if (!deletedPkgIds.has(cp.id) && !inFlightDeletedPackageIdsRef.current.has(cp.id)) {
-            mergedPkgMap.set(cp.id, cp);
-            markPackageIdPushed(cp.id);
+          if (deletedPkgIds.has(cp.id) || inFlightDeletedPackageIdsRef.current.has(cp.id)) {
+            await removeStorePackage(cp.id).catch(() => {});
           }
         }
-        const unsyncedLocalPkgs = packagesRef.current.filter(
-          (lp) =>
-            !deletedPkgIds.has(lp.id) &&
-            !inFlightDeletedPackageIdsRef.current.has(lp.id) &&
-            !mergedPkgMap.has(lp.id) &&
-            (inFlightPackageIdsRef.current.has(lp.id) ||
-              (!defaultPkgIds.has(lp.id) && !pushedPkgIds.has(lp.id)))
+
+        const activeCloudPkgs = cloudPkgs.filter(
+          (cp) => !deletedPkgIds.has(cp.id) && !inFlightDeletedPackageIdsRef.current.has(cp.id)
         );
-        for (const up of unsyncedLocalPkgs) {
+        cloudPackagesCountRef.current = activeCloudPkgs.length;
+        cloudPackagesMaxTsRef.current = activeCloudPkgs.reduce(
+          (max, p) => Math.max(max, p.updatedAtMs ?? 0),
+          0
+        );
+
+        const mergedPkgMap = new Map<string, RobuxPackage>();
+        for (const cp of activeCloudPkgs) {
+          mergedPkgMap.set(cp.id, cp);
+          markPackageIdPushed(cp.id);
+        }
+
+        const packagesToPushToCloud = packagesRef.current.filter((lp) => {
+          if (deletedPkgIds.has(lp.id) || inFlightDeletedPackageIdsRef.current.has(lp.id)) {
+            return false;
+          }
+          const cp = mergedPkgMap.get(lp.id);
+          if (dirtyPkgIds.has(lp.id) || inFlightPackageIdsRef.current.has(lp.id)) {
+            return true;
+          }
+          if (!cp) {
+            return !defaultPkgIds.has(lp.id) && !pushedPkgIds.has(lp.id);
+          }
+          return (lp.updatedAtMs ?? 0) > (cp.updatedAtMs ?? 0);
+        });
+
+        for (const up of packagesToPushToCloud) {
           mergedPkgMap.set(up.id, up);
-          await upsertStorePackage(up).catch(() => {});
-          markPackageIdPushed(up.id);
+          try {
+            await upsertStorePackage(up);
+            markPackageIdPushed(up.id);
+            clearPackageIdDirty(up.id);
+          } catch {
+            // Keep dirty flag so Admin can retry
+          }
         }
         const mergedPkgs = Array.from(mergedPkgMap.values()).sort(
           (a, b) => a.robux - b.robux
@@ -1709,8 +1811,13 @@ export default function App() {
       } else {
         for (const pkg of packagesRef.current) {
           if (!deletedPkgIds.has(pkg.id) && !inFlightDeletedPackageIdsRef.current.has(pkg.id)) {
-            await upsertStorePackage(pkg).catch(() => {});
-            markPackageIdPushed(pkg.id);
+            try {
+              await upsertStorePackage(pkg);
+              markPackageIdPushed(pkg.id);
+              clearPackageIdDirty(pkg.id);
+            } catch {
+              // Keep dirty flag
+            }
           }
         }
       }
@@ -1795,46 +1902,136 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    void (async () => {
+      const redirectResult = await completeGoogleRedirectResult();
+      if (!active || !redirectResult?.user) return;
+
+      const {
+        user: fbUser,
+        intent,
+        isReturningCloudUser,
+        pendingCheckout,
+      } = redirectResult;
+      const shouldExchangeCustomer =
+        intent === 'customer' ||
+        (!intent && sessionRef.current?.role !== 'admin');
+      if (!shouldExchangeCustomer) return;
+
+      try {
+        let firebaseIdToken = await fbUser.getIdToken();
+        const exchangeWithServer = async (idToken: string) =>
+          fetch('/api/users/google', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              firebaseIdToken: idToken,
+              isReturningUser: isReturningCloudUser,
+            }),
+          });
+
+        let res = await exchangeWithServer(firebaseIdToken);
+        if (res.status === 401) {
+          firebaseIdToken = await fbUser.getIdToken(true);
+          res = await exchangeWithServer(firebaseIdToken);
+        }
+
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          user?: RegisteredUser;
+          token?: string;
+          error?: string;
+        };
+        if (!active) return;
+
+        if (!res.ok || !data.ok || !data.user || !data.token) {
+          if (data.error) {
+            handleOpenAuth('signin', data.error);
+          }
+          return;
+        }
+
+        handleUserSignInRef.current?.(data.user, data.token, pendingCheckout);
+      } catch {
+        if (active) {
+          handleOpenAuth(
+            'signin',
+            'Unable to finish Google Sign-In. Please try again.'
+          );
+        }
+      }
+    })();
+
     const unsubAuth = subscribeFirebaseAuth((user) => {
       setFirebaseUser(user);
     });
-    return () => unsubAuth();
+    return () => {
+      active = false;
+      unsubAuth();
+    };
   }, []);
 
   useEffect(() => {
-    const unsubPkgs = subscribeStorePackages((cloudPackages) => {
-      cloudPackagesCountRef.current = cloudPackages.length;
-      if (cloudPackages.length === 0) return;
+    const unsubPkgs = subscribeStorePackages(
+      (cloudPackages) => {
+        cloudPackagesCountRef.current = cloudPackages.length;
+        const cloudMaxTs = cloudPackages.reduce(
+          (max, p) => Math.max(max, p.updatedAtMs ?? 0),
+          0
+        );
+        cloudPackagesMaxTsRef.current = cloudMaxTs;
+        if (cloudPackages.length === 0) return;
 
-      const deletedIds = loadDeletedPackageIds();
-      const map = new Map<string, RobuxPackage>();
-      for (const cp of cloudPackages) {
-        if (!inFlightDeletedPackageIdsRef.current.has(cp.id) && !deletedIds.has(cp.id)) {
-          map.set(cp.id, cp);
-          markPackageIdPushed(cp.id);
+        if (
+          persistenceModeRef.current !== 'ephemeral-tmp' &&
+          serverPackagesUpdatedAtRef.current > cloudMaxTs
+        ) {
+          return;
         }
-      }
-      for (const lp of packagesRef.current) {
-        if (inFlightPackageIdsRef.current.has(lp.id)) {
-          map.set(lp.id, lp);
-        }
-      }
-      const next = Array.from(map.values()).sort((a, b) => a.robux - b.robux);
-      if (next.length > 0) {
-        setPackages(next);
-        savePackages(next);
-      }
-    });
 
-    const unsubSettings = subscribeStoreSettings((cloudSettings) => {
-      if (!cloudSettings || inFlightGroupSettingsRef.current) return;
-      cloudSettingsReceivedRef.current = true;
-      const cloudTs = cloudSettings.updatedAtMs ?? 0;
-      if (cloudTs < latestGroupSettingsTsRef.current) return;
-      latestGroupSettingsTsRef.current = cloudTs;
-      setGroupSettings(cloudSettings);
-      saveGroupSettings(cloudSettings);
-    });
+        const deletedIds = loadDeletedPackageIds();
+        const dirtyIds = loadDirtyPackageIds();
+        const map = new Map<string, RobuxPackage>();
+        for (const cp of cloudPackages) {
+          if (!inFlightDeletedPackageIdsRef.current.has(cp.id) && !deletedIds.has(cp.id)) {
+            map.set(cp.id, cp);
+            markPackageIdPushed(cp.id);
+          }
+        }
+        for (const lp of packagesRef.current) {
+          if (
+            !inFlightDeletedPackageIdsRef.current.has(lp.id) &&
+            !deletedIds.has(lp.id) &&
+            (inFlightPackageIdsRef.current.has(lp.id) || dirtyIds.has(lp.id))
+          ) {
+            map.set(lp.id, lp);
+          }
+        }
+        const next = Array.from(map.values()).sort((a, b) => a.robux - b.robux);
+        if (next.length > 0) {
+          setPackages(next);
+          savePackages(next);
+        }
+      },
+      (err) => {
+        console.warn('Cloud package subscription warning:', err.message);
+      }
+    );
+
+    const unsubSettings = subscribeStoreSettings(
+      (cloudSettings) => {
+        if (!cloudSettings || inFlightGroupSettingsRef.current || isGroupSettingsDirty()) return;
+        cloudSettingsReceivedRef.current = true;
+        const cloudTs = cloudSettings.updatedAtMs ?? 0;
+        if (cloudTs < latestGroupSettingsTsRef.current) return;
+        latestGroupSettingsTsRef.current = cloudTs;
+        setGroupSettings(cloudSettings);
+        saveGroupSettings(cloudSettings);
+      },
+      (err) => {
+        console.warn('Cloud settings subscription warning:', err.message);
+      }
+    );
 
     const unsubPublicFeed = subscribePublicFeed((items) => {
       setPublicFeedItems(items);
@@ -1851,63 +2048,77 @@ export default function App() {
     if (!isAdmin || !isCloudConnected) return;
     void syncAllToFirestore();
 
-    const unsubOrders = subscribeStoreOrders((cloudOrders) => {
-      const deletedIds = loadDeletedOrderIds();
-      const seenCloudIds = new Set<string>();
-      const byId = new Map<string, OrderRecord>();
-      const feedById = new Map(publicFeedItemsRef.current.map((f) => [f.id, f]));
-      for (const co of cloudOrders) {
-        if (deletedIds.has(co.id) || inFlightDeletedOrderIdsRef.current.has(co.id)) {
-          // Purge previously deleted orders from Firestore permanently so they never come back
-          void removeStoreOrder(co.id).catch(() => {});
-          void removePublicFeedItem(co.id).catch(() => {});
-          continue;
-        }
-        seenCloudIds.add(co.id);
-        byId.set(co.id, co);
-        markOrderIdPushed(co.id);
-
-        if (
-          (co.status === 'Pending' || co.status === 'Approved' || co.status === 'Completed') &&
-          co.priceBdt > 0
-        ) {
-          const existingFeed = feedById.get(co.id);
-          if (!existingFeed || existingFeed.status !== co.status) {
-            void upsertPublicFeedItem(co).catch(() => {});
+    const unsubOrders = subscribeStoreOrders(
+      (cloudOrders) => {
+        syncEpochRef.current += 1;
+        const deletedIds = loadDeletedOrderIds();
+        const seenCloudIds = new Set<string>();
+        const byId = new Map<string, OrderRecord>();
+        const feedById = new Map(publicFeedItemsRef.current.map((f) => [f.id, f]));
+        for (const co of cloudOrders) {
+          if (deletedIds.has(co.id) || inFlightDeletedOrderIdsRef.current.has(co.id)) {
+            // Purge previously deleted orders from Firestore permanently so they never come back
+            void removeStoreOrder(co.id).catch(() => {});
+            void removePublicFeedItem(co.id).catch(() => {});
+            continue;
           }
-        } else if (co.status === 'Cancelled' && feedById.has(co.id)) {
-          void removePublicFeedItem(co.id).catch(() => {});
-        }
-      }
-      cloudOrderIdsRef.current = seenCloudIds;
-      for (const lo of ordersRef.current) {
-        if (deletedIds.has(lo.id) || inFlightDeletedOrderIdsRef.current.has(lo.id)) {
-          continue;
-        }
-        if (inFlightOrderIdsRef.current.has(lo.id) || !byId.has(lo.id)) {
-          byId.set(lo.id, lo);
-        }
-      }
-      const merged = Array.from(byId.values()).sort(
-        (a, b) =>
-          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-      );
-      setOrders(merged);
-      saveOrders(merged);
-    });
+          seenCloudIds.add(co.id);
+          byId.set(co.id, co);
+          markOrderIdPushed(co.id);
 
-    const unsubSecurityLogs = subscribePaymentSecurityLogs((cloudLogs) => {
-      setPaymentSecurityLogs((prev) => {
-        const byId = new Map<string, PaymentSecurityLog>();
-        for (const item of cloudLogs) byId.set(item.id, item);
-        for (const item of prev) {
-          if (!byId.has(item.id)) byId.set(item.id, item);
+          if (
+            (co.status === 'Pending' || co.status === 'Approved' || co.status === 'Completed') &&
+            co.priceBdt > 0
+          ) {
+            const existingFeed = feedById.get(co.id);
+            if (!existingFeed || existingFeed.status !== co.status) {
+              void upsertPublicFeedItem(co).catch(() => {});
+            }
+          } else if (co.status === 'Cancelled' && feedById.has(co.id)) {
+            void removePublicFeedItem(co.id).catch(() => {});
+          }
         }
-        return Array.from(byId.values())
-          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-          .slice(0, 250);
-      });
-    });
+        cloudOrderIdsRef.current = seenCloudIds;
+        for (const lo of ordersRef.current) {
+          if (deletedIds.has(lo.id) || inFlightDeletedOrderIdsRef.current.has(lo.id)) {
+            continue;
+          }
+          if (inFlightOrderIdsRef.current.has(lo.id) || !byId.has(lo.id)) {
+            byId.set(lo.id, lo);
+          }
+        }
+        const merged = Array.from(byId.values()).sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+        setOrders(merged);
+        saveOrders(merged);
+      },
+      (err) => {
+        console.warn('Cloud order subscription warning:', err.message);
+        setCloudConnectError(
+          err.message || 'Unable to read live orders from Cloud Database.'
+        );
+      }
+    );
+
+    const unsubSecurityLogs = subscribePaymentSecurityLogs(
+      (cloudLogs) => {
+        setPaymentSecurityLogs((prev) => {
+          const byId = new Map<string, PaymentSecurityLog>();
+          for (const item of cloudLogs) byId.set(item.id, item);
+          for (const item of prev) {
+            if (!byId.has(item.id)) byId.set(item.id, item);
+          }
+          return Array.from(byId.values())
+            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+            .slice(0, 250);
+        });
+      },
+      (err) => {
+        console.warn('Cloud security log subscription warning:', err.message);
+      }
+    );
 
     return () => {
       unsubOrders();
@@ -1925,10 +2136,13 @@ export default function App() {
       return;
     }
 
+    const cleanEmail = session.email.trim().toLowerCase();
     const unsubCustomerOrders = subscribeCustomerStoreOrders(
       session.email,
       (cloudCustomerOrders) => {
+        syncEpochRef.current += 1;
         const deletedIds = loadDeletedOrderIds();
+        const cloudIds = new Set<string>();
         const byId = new Map<string, OrderRecord>();
         for (const ord of ordersRef.current) {
           if (!deletedIds.has(ord.id) && !inFlightDeletedOrderIdsRef.current.has(ord.id)) {
@@ -1939,17 +2153,40 @@ export default function App() {
           if (deletedIds.has(co.id) || inFlightDeletedOrderIdsRef.current.has(co.id)) {
             continue;
           }
+          cloudIds.add(co.id);
           if (!inFlightOrderIdsRef.current.has(co.id)) {
-            byId.set(co.id, co);
+            const existing = byId.get(co.id);
+            byId.set(co.id, existing ? pickFresherOrder(existing, co) : co);
           }
           markOrderIdPushed(co.id);
         }
+        customerCloudOrderIdsRef.current = cloudIds;
         const merged = Array.from(byId.values()).sort(
           (a, b) =>
             new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
         );
         setOrders(merged);
         saveOrders(merged);
+
+        for (const ord of merged) {
+          if (
+            ord.userEmail.trim().toLowerCase() === cleanEmail &&
+            !cloudIds.has(ord.id) &&
+            !inFlightOrderIdsRef.current.has(ord.id) &&
+            !inFlightDeletedOrderIdsRef.current.has(ord.id) &&
+            !deletedIds.has(ord.id)
+          ) {
+            void upsertStoreOrder(ord, {
+              isAdminMode: isCloudConnectedRef.current,
+              mode: 'create',
+            }).catch((err) => {
+              console.warn('Customer Cloud order backfill warning:', err);
+            });
+          }
+        }
+      },
+      (err) => {
+        console.warn('Customer Cloud order subscription warning:', err.message);
       }
     );
 
@@ -2016,21 +2253,32 @@ export default function App() {
           },
           body: JSON.stringify({ firebaseIdToken }),
         });
-        if (!res.ok) {
-          if (!cancelled) setVerifiedCloudAdminEmail(null);
-          return;
-        }
         const data = (await res.json().catch(() => ({}))) as {
           email?: string;
+          error?: string;
         };
+        if (!res.ok) {
+          if (!cancelled) {
+            setVerifiedCloudAdminEmail(null);
+            setCloudConnectError(
+              data.error ||
+                `Signed in as ${firebaseUser.email || 'wrong account'}, which does not match the store owner Gmail. Click Switch Google Account.`
+            );
+          }
+          return;
+        }
         if (cancelled) return;
         const verifiedEmail =
           (typeof data.email === 'string' && data.email.trim()) ||
           firebaseUser.email ||
           null;
+        setCloudConnectError(null);
         setVerifiedCloudAdminEmail(verifiedEmail);
       } catch {
-        if (!cancelled) setVerifiedCloudAdminEmail(null);
+        if (!cancelled) {
+          setVerifiedCloudAdminEmail(null);
+          setCloudConnectError('Could not verify your Google Cloud session with the server.');
+        }
       }
     })();
     return () => {
@@ -2039,10 +2287,33 @@ export default function App() {
   }, [isAdmin, adminToken, firebaseUser]);
 
   const handleConnectCloud = async (forceSelect = false) => {
+    setCloudConnectError(null);
     try {
       await signInAdminWithGoogle(forceSelect);
-    } catch {
-      // Popup closed or blocked
+    } catch (error: unknown) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code || '')
+          : '';
+      if (code === 'auth/popup-blocked') {
+        return; // Redirect flow automatically triggered
+      }
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setCloudConnectError('Google sign-in popup was closed before completing cloud connection.');
+        return;
+      }
+      if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        setCloudConnectError(
+          `Domain "${host}" is not authorized in Firebase Auth yet. Add "${host}" in Firebase Console -> Authentication -> Settings -> Authorized Domains (or configure UPSTASH_REDIS_REST_URL in Vercel).`
+        );
+        return;
+      }
+      setCloudConnectError(
+        error instanceof Error && error.message
+          ? error.message
+          : 'Failed to connect Google Cloud account. Please try again.'
+      );
     }
   };
 
@@ -2070,7 +2341,11 @@ export default function App() {
     return false;
   };
 
-  const handleUserSignIn = (user: RegisteredUser, token: string) => {
+  const handleUserSignIn = (
+    user: RegisteredUser,
+    token: string,
+    openCheckoutAfter = false
+  ) => {
     const cleanUser: RegisteredUser = { ...user, password: '' };
     adminTokenRef.current = null;
     setAdminToken(null);
@@ -2102,11 +2377,12 @@ export default function App() {
     saveSession(nextSession);
     setAuthNotice(null);
     void syncFromServer();
-    if (pendingCheckoutAfterAuth) {
+    if (pendingCheckoutAfterAuth || openCheckoutAfter) {
       setPendingCheckoutAfterAuth(false);
       setIsCheckoutModalOpen(true);
     }
   };
+  handleUserSignInRef.current = handleUserSignIn;
 
   const handleUserSignUp = (newUser: RegisteredUser, token: string) => {
     const stampedNewUser: RegisteredUser = {
@@ -2326,48 +2602,88 @@ export default function App() {
   };
 
   // Admin Handlers (localStorage + authenticated Express /api sync + Firestore Cloud sync)
-  const handleAddPackage = async (pkg: RobuxPackage) => {
-    clearPackageIdDeleted(pkg.id);
-    inFlightPackageIdsRef.current.add(pkg.id);
-    const next = [...packages, pkg].sort((a, b) => a.robux - b.robux);
+  const handleAddPackage = async (pkg: RobuxPackage): Promise<AdminMutationResult> => {
+    const stamped: RobuxPackage = { ...pkg, updatedAtMs: Date.now() };
+    clearPackageIdDeleted(stamped.id);
+    markPackageIdDirty(stamped.id);
+    inFlightPackageIdsRef.current.add(stamped.id);
+    const next = [...packagesRef.current.filter((p) => p.id !== stamped.id), stamped].sort(
+      (a, b) => a.robux - b.robux
+    );
     setPackages(next);
     savePackages(next);
+
+    let serverSynced = false;
+    let cloudSynced = false;
+    let errMsg: string | undefined;
+
     try {
       const res = await fetch('/api/packages', {
         method: 'POST',
         headers: getAdminAuthHeaders(),
-        body: JSON.stringify(pkg),
+        body: JSON.stringify(stamped),
       });
       if (!promptAdminReauthIfNeeded(res) && res.ok) {
-        markPackageIdPushed(pkg.id);
+        serverSynced = true;
+        markPackageIdPushed(stamped.id);
       }
     } catch {
       // preserved in localStorage
     }
+
     if (isCloudConnectedRef.current) {
-      await upsertStorePackage(pkg).catch(() => {});
+      try {
+        await upsertStorePackage(stamped);
+        cloudSynced = true;
+        clearPackageIdDirty(stamped.id);
+        cloudPackagesMaxTsRef.current = Math.max(
+          cloudPackagesMaxTsRef.current,
+          stamped.updatedAtMs ?? Date.now()
+        );
+      } catch (err) {
+        errMsg = err instanceof Error ? err.message : 'Cloud write failed.';
+        setCloudConnectError('Failed to save item to Cloud Database. Click Sync All to Cloud to retry.');
+      }
+    } else if (serverSynced && persistenceModeRef.current !== 'ephemeral-tmp') {
+      clearPackageIdDirty(stamped.id);
     }
-    inFlightPackageIdsRef.current.delete(pkg.id);
+
+    inFlightPackageIdsRef.current.delete(stamped.id);
+    return {
+      ok: true,
+      cloudSynced,
+      serverSynced,
+      localOnly: !cloudSynced && (!serverSynced || persistenceModeRef.current === 'ephemeral-tmp'),
+      ...(errMsg ? { error: errMsg } : {}),
+    };
   };
 
-  const handleUpdatePackage = async (updatedPkg: RobuxPackage) => {
-    inFlightPackageIdsRef.current.add(updatedPkg.id);
-    const next = packages.map((p) => (p.id === updatedPkg.id ? updatedPkg : p));
+  const handleUpdatePackage = async (updatedPkg: RobuxPackage): Promise<AdminMutationResult> => {
+    const stamped: RobuxPackage = { ...updatedPkg, updatedAtMs: Date.now() };
+    markPackageIdDirty(stamped.id);
+    inFlightPackageIdsRef.current.add(stamped.id);
+    const next = packagesRef.current.map((p) => (p.id === stamped.id ? stamped : p));
     setPackages(next);
     savePackages(next);
+
+    let serverSynced = false;
+    let cloudSynced = false;
+    let errMsg: string | undefined;
+
     try {
-      const res = await fetch(`/api/packages/${encodeURIComponent(updatedPkg.id)}`, {
+      const res = await fetch(`/api/packages/${encodeURIComponent(stamped.id)}`, {
         method: 'PATCH',
         headers: getAdminAuthHeaders(),
         body: JSON.stringify({
-          robux: updatedPkg.robux,
-          title: updatedPkg.title,
-          tierLabel: updatedPkg.tierLabel,
-          category: updatedPkg.category,
-          originalPriceBdt: updatedPkg.originalPriceBdt,
-          priceBdt: updatedPkg.priceBdt,
-          deliveryNote: updatedPkg.deliveryNote,
-          image: updatedPkg.image,
+          robux: stamped.robux,
+          title: stamped.title,
+          tierLabel: stamped.tierLabel,
+          category: stamped.category,
+          originalPriceBdt: stamped.originalPriceBdt,
+          priceBdt: stamped.priceBdt,
+          deliveryNote: stamped.deliveryNote,
+          image: stamped.image,
+          updatedAtMs: stamped.updatedAtMs,
         }),
       });
       if (promptAdminReauthIfNeeded(res)) {
@@ -2376,46 +2692,98 @@ export default function App() {
         const postRes = await fetch('/api/packages', {
           method: 'POST',
           headers: getAdminAuthHeaders(),
-          body: JSON.stringify(updatedPkg),
+          body: JSON.stringify(stamped),
         });
-        if (postRes.ok) markPackageIdPushed(updatedPkg.id);
+        if (postRes.ok) {
+          serverSynced = true;
+          markPackageIdPushed(stamped.id);
+        }
       } else if (res.ok) {
-        markPackageIdPushed(updatedPkg.id);
+        serverSynced = true;
+        markPackageIdPushed(stamped.id);
       }
     } catch {
       // preserved in localStorage
     }
+
     if (isCloudConnectedRef.current) {
-      await upsertStorePackage(updatedPkg).catch(() => {});
+      try {
+        await upsertStorePackage(stamped);
+        cloudSynced = true;
+        clearPackageIdDirty(stamped.id);
+        cloudPackagesMaxTsRef.current = Math.max(
+          cloudPackagesMaxTsRef.current,
+          stamped.updatedAtMs ?? Date.now()
+        );
+      } catch (err) {
+        errMsg = err instanceof Error ? err.message : 'Cloud write failed.';
+        setCloudConnectError('Failed to save item update to Cloud Database. Click Sync All to Cloud to retry.');
+      }
+    } else if (serverSynced && persistenceModeRef.current !== 'ephemeral-tmp') {
+      clearPackageIdDirty(stamped.id);
     }
-    inFlightPackageIdsRef.current.delete(updatedPkg.id);
+
+    inFlightPackageIdsRef.current.delete(stamped.id);
+    return {
+      ok: true,
+      cloudSynced,
+      serverSynced,
+      localOnly: !cloudSynced && (!serverSynced || persistenceModeRef.current === 'ephemeral-tmp'),
+      ...(errMsg ? { error: errMsg } : {}),
+    };
   };
 
-  const handleDeletePackage = async (id: string) => {
+  const handleDeletePackage = async (id: string): Promise<AdminMutationResult> => {
     inFlightDeletedPackageIdsRef.current.add(id);
     markPackageIdDeleted(id);
-    const next = packages.filter((p) => p.id !== id);
+    clearPackageIdDirty(id);
+    const next = packagesRef.current.filter((p) => p.id !== id);
     setPackages(next);
     savePackages(next);
     if (selectedPackageId === id && next.length > 0) {
       setSelectedPackageId(next[0].id);
     }
+
+    let serverSynced = false;
+    let cloudSynced = false;
+    let errMsg: string | undefined;
+
     try {
       const res = await fetch(`/api/packages/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: getAdminAuthHeaders(false),
       });
-      promptAdminReauthIfNeeded(res);
+      if (!promptAdminReauthIfNeeded(res) && res.ok) {
+        serverSynced = true;
+      }
     } catch {
       // preserved in localStorage
     }
+
     if (isCloudConnectedRef.current) {
-      await removeStorePackage(id).catch(() => {});
+      try {
+        await removeStorePackage(id);
+        cloudSynced = true;
+      } catch (err) {
+        errMsg = err instanceof Error ? err.message : 'Cloud delete failed.';
+        setCloudConnectError('Failed to delete item from Cloud Database. Click Sync All to Cloud to retry.');
+      }
     }
+
     inFlightDeletedPackageIdsRef.current.delete(id);
+    return {
+      ok: true,
+      cloudSynced,
+      serverSynced,
+      localOnly: !cloudSynced && (!serverSynced || persistenceModeRef.current === 'ephemeral-tmp'),
+      ...(errMsg ? { error: errMsg } : {}),
+    };
   };
 
-  const handleUpdateOrderStatus = async (orderId: string, status: OrderStatus) => {
+  const handleUpdateOrderStatus = async (
+    orderId: string,
+    status: OrderStatus
+  ): Promise<AdminMutationResult> => {
     inFlightOrderIdsRef.current.add(orderId);
     syncEpochRef.current += 1;
     const isConfirmed = status === 'Approved' || status === 'Completed';
@@ -2439,6 +2807,10 @@ export default function App() {
     setOrders(next);
     saveOrders(next);
 
+    let serverSynced = false;
+    let cloudSynced = false;
+    let errMsg: string | undefined;
+
     try {
       const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}`, {
         method: 'PATCH',
@@ -2448,7 +2820,7 @@ export default function App() {
 
       let savedPayload: OrderRecord | null = null;
       if (promptAdminReauthIfNeeded(res)) {
-        // Re-auth modal triggered
+        errMsg = 'Admin session expired.';
       } else if (res.status === 404 && nextOrder) {
         const postRes = await fetch('/api/orders', {
           method: 'POST',
@@ -2456,10 +2828,12 @@ export default function App() {
           body: JSON.stringify({ ...nextOrder, adminAction: true }),
         });
         if (!promptAdminReauthIfNeeded(postRes) && postRes.ok) {
+          serverSynced = true;
           markOrderIdPushed(orderId);
           savedPayload = (await postRes.json().catch(() => null)) as OrderRecord | null;
         }
       } else if (res.ok) {
+        serverSynced = true;
         markOrderIdPushed(orderId);
         savedPayload = (await res.json().catch(() => null)) as OrderRecord | null;
       }
@@ -2478,33 +2852,38 @@ export default function App() {
       }
 
       if (isCloudConnectedRef.current && nextOrder) {
-        await upsertStoreOrder(nextOrder).catch(() => {});
-        if (status === 'Cancelled') {
-          await removePublicFeedItem(nextOrder.id).catch(() => {});
-        } else if (
-          status === 'Pending' ||
-          status === 'Approved' ||
-          status === 'Completed'
-        ) {
-          await upsertPublicFeedItem(nextOrder).catch(() => {});
-        }
-        if (nextOrder.transactionId && isConfirmed) {
-          const normMethod: 'Nagad' | 'Rocket' | 'bKash' =
-            nextOrder.paymentMethod.toLowerCase().includes('rocket')
-              ? 'Rocket'
-              : nextOrder.paymentMethod.toLowerCase().includes('bkash')
-              ? 'bKash'
-              : 'Nagad';
-          await reserveUniqueTrxIdInFirestore({
-            trxId: nextOrder.transactionId,
-            method: normMethod,
-            orderId: nextOrder.id,
-            orderNumber: nextOrder.orderNumber,
-            userEmail: nextOrder.userEmail,
-            amountBdt: nextOrder.priceBdt,
-            status: 'verified_approved',
-            usedAt: optimisticConfirmedAt,
-          }).catch(() => {});
+        try {
+          await upsertStoreOrder(nextOrder);
+          cloudSynced = true;
+          if (status === 'Cancelled') {
+            await removePublicFeedItem(nextOrder.id).catch(() => {});
+          } else if (
+            status === 'Pending' ||
+            status === 'Approved' ||
+            status === 'Completed'
+          ) {
+            await upsertPublicFeedItem(nextOrder).catch(() => {});
+          }
+          if (nextOrder.transactionId && isConfirmed) {
+            const normMethod: 'Nagad' | 'Rocket' | 'bKash' =
+              nextOrder.paymentMethod.toLowerCase().includes('rocket')
+                ? 'Rocket'
+                : nextOrder.paymentMethod.toLowerCase().includes('bkash')
+                ? 'bKash'
+                : 'Nagad';
+            await reserveUniqueTrxIdInFirestore({
+              trxId: nextOrder.transactionId,
+              method: normMethod,
+              orderId: nextOrder.id,
+              orderNumber: nextOrder.orderNumber,
+              userEmail: nextOrder.userEmail,
+              amountBdt: nextOrder.priceBdt,
+              status: 'verified_approved',
+              usedAt: optimisticConfirmedAt,
+            }).catch(() => {});
+          }
+        } catch (err) {
+          errMsg = err instanceof Error ? err.message : 'Cloud order update failed.';
         }
       }
     } catch {
@@ -2512,17 +2891,25 @@ export default function App() {
     } finally {
       inFlightOrderIdsRef.current.delete(orderId);
     }
+
+    return {
+      ok: true,
+      cloudSynced,
+      serverSynced,
+      localOnly: !cloudSynced && (!serverSynced || persistenceModeRef.current === 'ephemeral-tmp'),
+      ...(errMsg ? { error: errMsg } : {}),
+    };
   };
 
-  const handleUnlockOrderTimer = async (orderId: string) => {
+  const handleUnlockOrderTimer = async (orderId: string): Promise<AdminMutationResult> => {
     const nowMs = Date.now();
     inFlightOrderIdsRef.current.add(orderId);
     syncEpochRef.current += 1;
-    const existingOrder = orders.find((o) => o.id === orderId);
+    const existingOrder = ordersRef.current.find((o) => o.id === orderId);
     const nextOrder = existingOrder
       ? { ...existingOrder, unlockAtMs: nowMs }
       : null;
-    const next = orders.map((o) =>
+    const next = ordersRef.current.map((o) =>
       o.id === orderId ? { ...o, unlockAtMs: nowMs } : o
     );
     setOrders(next);
@@ -2579,6 +2966,10 @@ export default function App() {
       }
     }
 
+    let serverSynced = false;
+    let cloudSynced = false;
+    let errMsg: string | undefined;
+
     try {
       const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}`, {
         method: 'PATCH',
@@ -2586,25 +2977,42 @@ export default function App() {
         body: JSON.stringify({ unlockAtMs: nowMs, adminAction: true }),
       });
       if (promptAdminReauthIfNeeded(res)) {
-        // Re-auth modal triggered
+        errMsg = 'Admin session expired.';
       } else if (res.status === 404 && nextOrder) {
         const postRes = await fetch('/api/orders', {
           method: 'POST',
           headers: getAdminAuthHeaders(),
           body: JSON.stringify({ ...nextOrder, adminAction: true }),
         });
-        if (postRes.ok) markOrderIdPushed(orderId);
+        if (postRes.ok) {
+          serverSynced = true;
+          markOrderIdPushed(orderId);
+        }
       } else if (res.ok) {
+        serverSynced = true;
         markOrderIdPushed(orderId);
       }
       if (isCloudConnectedRef.current && nextOrder) {
-        await upsertStoreOrder(nextOrder).catch(() => {});
+        try {
+          await upsertStoreOrder(nextOrder);
+          cloudSynced = true;
+        } catch (err) {
+          errMsg = err instanceof Error ? err.message : 'Cloud update failed.';
+        }
       }
     } catch {
       // offline fallback preserved
     } finally {
       inFlightOrderIdsRef.current.delete(orderId);
     }
+
+    return {
+      ok: true,
+      cloudSynced,
+      serverSynced,
+      localOnly: !cloudSynced && (!serverSynced || persistenceModeRef.current === 'ephemeral-tmp'),
+      ...(errMsg ? { error: errMsg } : {}),
+    };
   };
 
   const handleDeleteOrder = (orderId: string) => {
@@ -2631,15 +3039,23 @@ export default function App() {
       });
   };
 
-  const handleSaveGroupSettings = async (settings: GroupSettings) => {
+  const handleSaveGroupSettings = async (
+    settings: GroupSettings
+  ): Promise<AdminMutationResult> => {
     const stamped: GroupSettings = {
       ...settings,
       updatedAtMs: Date.now(),
     };
     inFlightGroupSettingsRef.current = true;
+    setGroupSettingsDirty(true);
     latestGroupSettingsTsRef.current = stamped.updatedAtMs ?? Date.now();
     setGroupSettings(stamped);
     saveGroupSettings(stamped);
+
+    let serverSynced = false;
+    let cloudSynced = false;
+    let errMsg: string | undefined;
+
     try {
       const res = await fetch('/api/group-settings', {
         method: 'PUT',
@@ -2647,14 +3063,37 @@ export default function App() {
         body: JSON.stringify(stamped),
       }).catch(() => null);
       if (res) {
-        promptAdminReauthIfNeeded(res);
+        if (!promptAdminReauthIfNeeded(res) && res.ok) {
+          serverSynced = true;
+        } else if (!res.ok) {
+          const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+          errMsg = errJson.error || 'Could not save group settings on server.';
+        }
       }
       if (isCloudConnectedRef.current) {
-        await saveStoreGroupSettings(stamped).catch(() => {});
+        try {
+          await saveStoreGroupSettings(stamped);
+          cloudSynced = true;
+          cloudSettingsReceivedRef.current = true;
+          setGroupSettingsDirty(false);
+        } catch (err) {
+          errMsg = err instanceof Error ? err.message : 'Cloud settings write failed.';
+          setCloudConnectError('Failed to sync Group Settings to Cloud Database. Click Sync All to Cloud to retry.');
+        }
+      } else if (serverSynced && persistenceModeRef.current !== 'ephemeral-tmp') {
+        setGroupSettingsDirty(false);
       }
     } finally {
       inFlightGroupSettingsRef.current = false;
     }
+
+    return {
+      ok: true,
+      cloudSynced,
+      serverSynced,
+      localOnly: !cloudSynced && (!serverSynced || persistenceModeRef.current === 'ephemeral-tmp'),
+      ...(errMsg ? { error: errMsg } : {}),
+    };
   };
 
   const handleAddVerifiedPayment = async (payload: {
@@ -3061,6 +3500,11 @@ export default function App() {
           trxId: cleanTrxId,
           senderPhone: cleanSenderPhone || undefined,
           packageId: selectedPackage.id,
+          packageSnapshot: {
+            packageTitle: selectedPackage.title,
+            robuxAmount: selectedPackage.robux,
+            priceBdt: selectedPackage.priceBdt,
+          },
           expectedAmountBdt: selectedPackage.priceBdt,
           userEmail,
           userName: currentUser ? currentUser.name : 'Store Admin',
@@ -3136,10 +3580,16 @@ export default function App() {
             firebaseUserRef.current.email?.toLowerCase() === savedOrder.userEmail.toLowerCase()
         );
       if (canWriteCloudOrder) {
-        void upsertStoreOrder(savedOrder, {
+        const writeMode: 'create' | 'update' =
+          existingWaiting && savedOrder.id === existingWaiting.id
+            ? 'update'
+            : 'create';
+        await upsertStoreOrder(savedOrder, {
           isAdminMode: isCloudConnectedRef.current,
-          mode: existingWaiting ? 'update' : 'create',
-        }).catch(() => {});
+          mode: writeMode,
+        }).catch((err) => {
+          console.warn('Cloud order write warning:', err);
+        });
         if (
           isCloudConnectedRef.current &&
           (savedOrder.status === 'Pending' ||
@@ -3154,7 +3604,7 @@ export default function App() {
             : methodLabel.toLowerCase().includes('bkash')
             ? 'bKash'
             : 'Nagad';
-        void reserveUniqueTrxIdInFirestore(
+        await reserveUniqueTrxIdInFirestore(
           {
             trxId: submitData.normalizedTrxId || cleanTrxId,
             method: normMethod,
@@ -3170,7 +3620,9 @@ export default function App() {
             usedAt: savedOrder.confirmedAt || savedOrder.createdAt,
           },
           isCloudConnectedRef.current
-        ).catch(() => {});
+        ).catch((err) => {
+          console.warn('Cloud TrxID reservation warning:', err);
+        });
       }
 
       void syncFromServer();
@@ -3447,16 +3899,18 @@ export default function App() {
               groupSettings={groupSettings}
               isCloudConnected={isCloudConnected}
               connectedCloudEmail={firebaseUser?.email || null}
+              cloudConnectError={cloudConnectError}
               isSyncingCloud={isSyncingCloud}
               persistenceMode={persistenceMode}
               onConnectCloud={(force) => void handleConnectCloud(force)}
+              onDismissCloudError={() => setCloudConnectError(null)}
               onSyncCloudNow={() => void syncAllToFirestore()}
               onSignOut={handleSignOut}
               onAddPackage={handleAddPackage}
               onUpdatePackage={handleUpdatePackage}
               onDeletePackage={handleDeletePackage}
               onUpdateOrderStatus={(id, st) => handleUpdateOrderStatus(id, st)}
-              onUnlockOrderTimer={(id) => void handleUnlockOrderTimer(id)}
+              onUnlockOrderTimer={(id) => handleUnlockOrderTimer(id)}
               onDeleteOrder={handleDeleteOrder}
               onAddVerifiedPayment={handleAddVerifiedPayment}
               onDeleteVerifiedPayment={(id) => void handleDeleteVerifiedPayment(id)}
@@ -4264,6 +4718,7 @@ export default function App() {
             isOpen={isAuthModalOpen}
             initialMode={authModalMode}
             noticeMessage={authNotice}
+            pendingCheckoutAfterAuth={pendingCheckoutAfterAuth}
             onClose={() => {
               setIsAuthModalOpen(false);
               setAuthNotice(null);
