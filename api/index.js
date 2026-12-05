@@ -40,6 +40,7 @@ import {
 } from './_paymentSecurity.js';
 import { getPersistenceMode, readStoreFromKv, writeStoreToKv } from './_storePersistence.js';
 import { sendAccountCreatedWelcomeEmail } from './_welcomeEmail.js';
+import robloxVerifyHandler from './roblox/verify.js';
 
 const STORE_FILE = path.join('/tmp', 'robuxora-store.json');
 
@@ -389,15 +390,45 @@ async function writeStoreAsync(store) {
   await writeStoreToKv(store);
 }
 
+function extractApiParts(req) {
+  const rawUrl = String(req.url || '');
+  const [rawPathname, rawSearch = ''] = rawUrl.split('?');
+  const params = new URLSearchParams(rawSearch);
+  const qPath = req.query?.__api_path;
+  const rawRewrittenPath =
+    typeof qPath === 'string' && qPath.trim()
+      ? qPath
+      : Array.isArray(qPath) && qPath.length > 0
+      ? qPath.join('/')
+      : params.get('__api_path') || '';
+
+  const sourcePath = rawRewrittenPath.trim()
+    ? rawRewrittenPath.replace(/^\/+/, '').replace(/^api\/?/, '')
+    : rawPathname.replace(/^\/api\/?/, '');
+  const cleanPath = sourcePath.replace(/\/+$/, '');
+  if (!cleanPath || cleanPath === 'index') return [];
+  return cleanPath
+    .split('/')
+    .filter(Boolean)
+    .map((segment) => {
+      try {
+        return decodeURIComponent(segment);
+      } catch {
+        return segment;
+      }
+    });
+}
+
 export default async function handler(req, res) {
   applySecurityHeaders(res, true);
-  const urlPath = (req.url || '').split('?')[0];
-  const subPath = urlPath.replace(/^\/api\/?/, '').replace(/\/+$/, '');
-  const parts = subPath ? subPath.split('/').map((s) => decodeURIComponent(s)) : [];
+  const parts = extractApiParts(req);
   const method = (req.method || 'GET').toUpperCase();
   if (method === 'OPTIONS') {
     res.status(204).end();
     return;
+  }
+  if (parts[0] === 'roblox' && parts[1] === 'verify' && parts.length === 2) {
+    return robloxVerifyHandler(req, res);
   }
   const { body, rawBody } = await readBodyAndRaw(req);
 

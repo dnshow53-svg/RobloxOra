@@ -5,6 +5,10 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
+      "source": "/api/((?!index$).*)",
+      "destination": "/api/index?__api_path=$1"
+    },
+    {
       "source": "/((?!api/|assets/|src/assets/|uploads/|.*\\..*).*)",
       "destination": "/index.html"
     }

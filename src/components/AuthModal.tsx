@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { AlertTriangle, Lock, Shield, UserPlus, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Lock, Shield, UserPlus, X } from 'lucide-react';
 import { RegisteredUser } from '../data/packages';
 import { signInCustomerWithGoogle } from '../firebase';
 
@@ -47,11 +47,15 @@ export function AuthModal({
   const [adminPassword, setAdminPassword] = useState('');
   const [isSubmittingAdmin, setIsSubmittingAdmin] = useState(false);
   const [isGoogleAuthLoading, setIsGoogleAuthLoading] = useState(false);
+  const [unauthorizedHost, setUnauthorizedHost] = useState<string | null>(null);
+  const [copiedDomain, setCopiedDomain] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
       setMode(initialMode);
       setError(null);
+      setUnauthorizedHost(null);
+      setCopiedDomain(false);
       setAdminEmail('');
       setAdminPassword('');
     } else {
@@ -60,6 +64,8 @@ export function AuthModal({
       setAdminEmail('');
       setAdminPassword('');
       setError(null);
+      setUnauthorizedHost(null);
+      setCopiedDomain(false);
     }
   }, [isOpen, initialMode]);
 
@@ -75,6 +81,8 @@ export function AuthModal({
   const switchMode = (next: AuthModalMode) => {
     setMode(next);
     setError(null);
+    setUnauthorizedHost(null);
+    setCopiedDomain(false);
     setAdminEmail('');
     setAdminPassword('');
     setLoginPassword('');
@@ -270,10 +278,13 @@ export function AuthModal({
         msg.includes('cancelled-popup-request')
       ) {
         setError(null);
+        setUnauthorizedHost(null);
       } else if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
         const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        setUnauthorizedHost(host);
+        setCopiedDomain(false);
         setError(
-          `Domain "${host}" is not authorized for Google Sign-In yet. Add "${host}" in Firebase Console -> Authentication -> Settings -> Authorized Domains, or sign in with Gmail & password below.`
+          `Domain "${host}" is not authorized in Firebase Auth yet. Add it in Firebase Console -> Authentication -> Settings -> Authorized domains (or use your main production domain / Gmail & password below).`
         );
       } else if (
         code === 'auth/operation-not-supported-in-this-environment' ||
@@ -360,10 +371,40 @@ export function AuthModal({
               {error && (
                 <div
                   role="alert"
-                  className="flex items-start gap-2.5 rounded-lg bg-red-500/10 border border-red-500/30 p-3.5 text-xs font-medium text-red-300"
+                  className="rounded-lg bg-red-500/10 border border-red-500/30 p-3.5 text-xs font-medium text-red-300 space-y-2.5"
                 >
-                  <AlertTriangle className="w-4 h-4 shrink-0 text-red-400 mt-0.5" aria-hidden="true" />
-                  <span>{error}</span>
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-red-400 mt-0.5" aria-hidden="true" />
+                    <span className="break-words">{error}</span>
+                  </div>
+                  {unauthorizedHost && (
+                    <div className="pl-6 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                            void navigator.clipboard.writeText(unauthorizedHost).then(() => {
+                              setCopiedDomain(true);
+                              window.setTimeout(() => setCopiedDomain(false), 2000);
+                            }).catch(() => {});
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-red-500/20 hover:bg-red-500/30 border border-red-400/40 px-3 py-1 text-[11px] font-semibold text-red-100 transition-colors"
+                      >
+                        {copiedDomain ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-300" aria-hidden="true" />
+                            <span>Copied!</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Copy Domain</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 

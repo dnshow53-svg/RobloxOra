@@ -4810,7 +4810,7 @@ export default function App() {
       )}
 
       {/* Need Help? Floating Button & Support Popup */}
-      <div className="fixed bottom-6 left-6 z-50">
+      <div className="fixed bottom-6 left-6 z-40">
         {isHelpMenuOpen && (
           <div className="absolute bottom-16 left-0 w-64 rounded-2xl bg-[#17131D] border border-white/15 p-3.5 shadow-2xl space-y-2.5 animate-in fade-in slide-in-from-bottom-2 duration-200">
             <div className="flex items-center justify-between border-b border-white/10 pb-2">
