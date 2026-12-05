@@ -406,16 +406,32 @@ export function normalizeMethodName(method) {
   return 'Nagad';
 }
 
-export function normalizePhoneNumber(rawPhone) {
+export function normalizePhoneNumber(rawPhone, allowRocketAccount = false) {
   const digits = String(rawPhone || '').replace(/[^\d]/g, '');
   if (!digits) return '';
   if (digits.startsWith('8801') && digits.length === 13) {
     return `0${digits.slice(3)}`;
   }
+  if (allowRocketAccount && digits.startsWith('8801') && digits.length === 14 && /^8801[3-9]\d{9}$/.test(digits)) {
+    return `0${digits.slice(3, 13)}`;
+  }
   if (/^01[3-9]\d{8}$/.test(digits)) {
     return digits;
   }
+  if (allowRocketAccount && /^01[3-9]\d{9}$/.test(digits)) {
+    return digits.slice(0, 11);
+  }
   return '';
+}
+
+export function phonesMatch(phoneA, phoneB) {
+  const a = normalizePhoneNumber(phoneA, true);
+  const b = normalizePhoneNumber(phoneB, true);
+  return Boolean(a && b && a === b);
+}
+
+export function amountsMatchExact(amountA, amountB) {
+  return Math.round(Number(amountA || 0) * 100) === Math.round(Number(amountB || 0) * 100);
 }
 
 export function validateSenderPhone(rawPhone) {
@@ -499,13 +515,17 @@ export function parseMfsSmsStrict(rawText, senderHint = '') {
     method = 'Nagad';
   }
 
-  // Must carry real incoming MFS credit phrasing (reject arbitrary spoofed text without MFS context)
+  // Must carry real incoming MFS credit phrasing (reject arbitrary spoofed or outgoing text)
   const hasMfsCreditSignal =
-    /(you have received|received\s+(?:tk|bdt|taka|money)|cash\s*in|send\s*money\s+received|money\s+received|received\s+from)/i.test(
+    /(you have received|received\s+(?:tk|bdt|taka|money)|money\s+received|send\s*money\s+received|cash[\-\s]*in|received\s+from|credited(?:\s+to|\s+with|\s+tk|\s+bdt)?|p2p\s+(?:transfer|received|from)|fund\s+received|transfer\s+from)/i.test(
       text
     );
-  const hasTrxLabel = /(?:trxid|txnid|txid|trx\s*id|txn\s*id|ref)\s*[:#\-]?\s*[A-Z0-9]{6,20}/i.test(text);
-  if (!hasMfsCreditSignal || !hasTrxLabel) {
+  const explicitTrxRegex =
+    /(?:trx\s*id|txn\s*id|txid|trxid|txnid|txn\s*no|transaction\s*id)\s*[:#\-]?\s*([A-Z0-9]{6,20})/i;
+  const refTrxRegex = /(?:ref(?:\s*id|\s*no)?)\s*[:#\-]?\s*([A-Z0-9]{6,20})/i;
+  const trxMatch = text.match(explicitTrxRegex) || text.match(refTrxRegex);
+
+  if (!hasMfsCreditSignal || !trxMatch) {
     return {
       ok: false,
       suspicious: true,
@@ -523,14 +543,25 @@ export function parseMfsSmsStrict(rawText, senderHint = '') {
     };
   }
 
-  const trxMatch =
-    text.match(/(?:trxid|txnid|txid|trx\s*id|txn\s*id|ref)\s*[:#\-]?\s*([A-Z0-9]{6,20})/i);
-  const amountMatch =
-    text.match(/(?:tk|bdt|taka)\s*\.?\s*([0-9,]+(?:\.[0-9]{1,2})?)/i) ||
-    text.match(/([0-9,]+(?:\.[0-9]{1,2})?)\s*(?:tk|bdt|taka)/i);
+  // Exclude Fee / Balance / Commission snippets when extracting received BDT amount
+  const textWithoutBalOrFee = text.replace(
+    /\b(?:new\s+balance|current\s+balance|balance|bal|fee|charge|comm|commission)\b\s*[:#\-]?\s*(?:tk|bdt|taka)?\.?\s*[0-9,]+(?:\.[0-9]{1,2})?(?:\s*(?:tk|bdt|taka))?/gi,
+    ' '
+  );
+  const labeledAmountMatch = textWithoutBalOrFee.match(
+    /(?:amount|amt|received|credited|cash[\-\s]*in)\s*[:\-]?\s*(?:tk|bdt|taka)?\.?\s*([0-9,]+(?:\.[0-9]{1,2})?)/i
+  );
+  const currencyPrefixMatch = textWithoutBalOrFee.match(
+    /(?:tk|bdt|taka)\s*\.?\s*([0-9,]+(?:\.[0-9]{1,2})?)/i
+  );
+  const currencySuffixMatch = textWithoutBalOrFee.match(
+    /([0-9,]+(?:\.[0-9]{1,2})?)\s*(?:tk|bdt|taka)\b/i
+  );
+  const amountMatch = labeledAmountMatch || currencyPrefixMatch || currencySuffixMatch;
 
   const trxId = trxMatch?.[1]?.toUpperCase().trim() || '';
-  const amountBdt = amountMatch?.[1] ? Number(amountMatch[1].replace(/,/g, '')) : 0;
+  const rawAmt = amountMatch?.[1] ? Number(amountMatch[1].replace(/,/g, '')) : 0;
+  const amountBdt = Number.isFinite(rawAmt) ? Math.round(rawAmt * 100) / 100 : 0;
 
   const trxCheck = validateMfsTrxId(method, trxId);
   if (!trxCheck.valid) {
@@ -544,13 +575,13 @@ export function parseMfsSmsStrict(rawText, senderHint = '') {
     };
   }
 
-  const senderMatch = text.match(/\bfrom\s+(?:\+?88)?(01[3-9]\d{8})\b/i) ||
-    text.match(/\b(01[3-9]\d{8})\b/);
-  const receiverMatch = text.match(/\bto\s+(?:account\s+)?(?:\+?88)?(01[3-9]\d{8})\b/i);
-
-  const senderPhone = senderMatch?.[1] ? normalizePhoneNumber(senderMatch[1]) : undefined;
-  const receiverInSms = receiverMatch?.[1] ? normalizePhoneNumber(receiverMatch[1]) : undefined;
-  const expectedReceiver = normalizePhoneNumber(OFFICIAL_MFS_NUMBER);
+  const receiverMatch = text.match(
+    /(?:\bto\s+(?:a\/c|account|no|wallet)?|\breceiver(?:\s*a\/c|\s*no)?)\s*[:#\-]?\s*(?:\+?88)?(01[3-9]\d{8,9})\b/i
+  );
+  const receiverInSms = receiverMatch?.[1]
+    ? normalizePhoneNumber(receiverMatch[1], true)
+    : undefined;
+  const expectedReceiver = normalizePhoneNumber(OFFICIAL_MFS_NUMBER, true);
 
   if (receiverInSms && expectedReceiver && receiverInSms !== expectedReceiver) {
     return {
@@ -559,10 +590,32 @@ export function parseMfsSmsStrict(rawText, senderHint = '') {
       trxId: trxCheck.normalized,
       method,
       amountBdt,
-      senderPhone,
       receiverPhone: receiverInSms,
       error: `Receiver wallet ${receiverInSms} does not match official store wallet ${expectedReceiver}.`,
     };
+  }
+
+  const explicitSenderMatch = text.match(
+    /(?:\bsender|\buddokta|\bfrom\s+(?:a\/c|account|no)?)\s*[:#\-]?\s*(?:\+?88)?(01[3-9]\d{8,9})\b/i
+  );
+  let senderPhone = explicitSenderMatch?.[1]
+    ? normalizePhoneNumber(explicitSenderMatch[1], true)
+    : undefined;
+
+  if (!senderPhone) {
+    const allPhoneMatches = Array.from(
+      text.matchAll(/(?:\+?88)?(01[3-9]\d{8,9})\b/g)
+    );
+    for (const m of allPhoneMatches) {
+      const candidate = normalizePhoneNumber(m[1], true);
+      if (candidate && candidate !== expectedReceiver && candidate !== receiverInSms) {
+        senderPhone = candidate;
+        break;
+      }
+    }
+  }
+  if (senderPhone && (senderPhone === expectedReceiver || senderPhone === receiverInSms)) {
+    senderPhone = undefined;
   }
 
   return {
@@ -807,7 +860,7 @@ export function normalizeSecurityDatabaseFields(store) {
     ? store.paymentSecurityLogs.slice(0, MAX_SECURITY_LOGS)
     : [];
   pruneWebhookNonces(store);
-  store.schemaVersion = 2;
+  store.schemaVersion = Math.max(3, Number(store.schemaVersion) || 0);
   return store;
 }
 
@@ -1095,8 +1148,8 @@ export function verifyAndProcessCustomerPayment(store, params, clientIp = 'unkno
     if (
       senderCheck.normalized &&
       matchedPayment.senderPhone &&
-      normalizePhoneNumber(matchedPayment.senderPhone) &&
-      normalizePhoneNumber(matchedPayment.senderPhone) !== senderCheck.normalized
+      normalizePhoneNumber(matchedPayment.senderPhone, true) &&
+      !phonesMatch(matchedPayment.senderPhone, senderCheck.normalized)
     ) {
       const errMsg = `Sender number mismatch: payment SMS sender (${matchedPayment.senderPhone}) does not match submitted sender (${senderCheck.normalized}). Flagged for Admin review.`;
       appendSecurityLog(store, {
@@ -1118,7 +1171,11 @@ export function verifyAndProcessCustomerPayment(store, params, clientIp = 'unkno
     }
 
     // Reject and flag underpayment
-    if (expectedAmount > 0 && matchedPayment.amountBdt < expectedAmount) {
+    if (
+      expectedAmount > 0 &&
+      !amountsMatchExact(matchedPayment.amountBdt, expectedAmount) &&
+      matchedPayment.amountBdt < expectedAmount
+    ) {
       const errMsg = `Amount mismatch (underpaid): TrxID ${trxCheck.normalized} received ৳${matchedPayment.amountBdt} BDT, but ${pkg?.title || 'package'} requires ৳${expectedAmount} BDT. Flagged as suspicious.`;
       appendSecurityLog(store, {
         category: 'suspicious',
@@ -1147,7 +1204,11 @@ export function verifyAndProcessCustomerPayment(store, params, clientIp = 'unkno
     }
 
     // Flag overpayment (amount > expected) and hold Pending for Admin inspection
-    if (expectedAmount > 0 && matchedPayment.amountBdt > expectedAmount) {
+    if (
+      expectedAmount > 0 &&
+      !amountsMatchExact(matchedPayment.amountBdt, expectedAmount) &&
+      matchedPayment.amountBdt > expectedAmount
+    ) {
       const flagMsg = `Amount anomaly flagged: TrxID ${trxCheck.normalized} received ৳${matchedPayment.amountBdt} BDT vs expected ৳${expectedAmount} BDT (overpayment). Order placed on Pending Hold for Admin verification.`;
       appendSecurityLog(store, {
         category: 'suspicious',
@@ -1237,4 +1298,216 @@ export function verifyAndProcessCustomerPayment(store, params, clientIp = 'unkno
     matchedPayment: null,
     pkg,
   };
+}
+
+export function reconcilePendingOrdersWithPayments(store, source = 'reconcile') {
+  normalizeSecurityDatabaseFields(store);
+  const payments = Array.isArray(store.verifiedPayments) ? store.verifiedPayments : [];
+  const orders = Array.isArray(store.orders) ? store.orders : [];
+  if (payments.length === 0 || orders.length === 0) {
+    return { changed: false, approvedOrders: [], flaggedOrders: [] };
+  }
+
+  let changed = false;
+  const approvedOrders = [];
+  const flaggedOrders = [];
+  const nowIso = new Date().toISOString();
+
+  // First ensure any already verified/approved order marks its matching receipt as claimed
+  for (const ord of orders) {
+    const trx = String(ord?.transactionId || '').trim().toUpperCase();
+    if (!trx || (!ord.paymentVerified && ord.status !== 'Approved' && ord.status !== 'Completed')) {
+      continue;
+    }
+    const orderMethod = normalizeMethodName(ord.paymentMethod || 'Nagad');
+    const unlinked = payments.find(
+      (p) =>
+        String(p?.trxId || '').trim().toUpperCase() === trx &&
+        normalizeMethodName(p.method || 'Nagad') === orderMethod &&
+        !p.usedByOrderId
+    );
+    if (unlinked) {
+      unlinked.usedByOrderId = ord.orderNumber;
+      changed = true;
+    }
+  }
+
+  // Second match Pending orders against verified incoming MFS receipts
+  for (let i = 0; i < orders.length; i += 1) {
+    const ord = orders[i];
+    if (!ord || ord.status !== 'Pending' || ord.paymentVerified) continue;
+    const trx = String(ord.transactionId || '').trim().toUpperCase();
+    if (!trx) continue;
+    const orderMethod = normalizeMethodName(ord.paymentMethod || 'Nagad');
+
+    const matched = payments.find(
+      (p) =>
+        String(p?.trxId || '').trim().toUpperCase() === trx &&
+        normalizeMethodName(p.method || 'Nagad') === orderMethod &&
+        (!p.usedByOrderId || p.usedByOrderId === ord.orderNumber)
+    );
+
+    if (!matched) {
+      const wrongMethod = payments.find(
+        (p) =>
+          String(p?.trxId || '').trim().toUpperCase() === trx &&
+          normalizeMethodName(p.method || 'Nagad') !== orderMethod
+      );
+      if (wrongMethod && ord.paymentFlag !== 'payment_method_mismatch') {
+        const flagReason = `Payment method mismatch on Order ${ord.orderNumber}: receipt was ${wrongMethod.method}, customer selected ${orderMethod}.`;
+        orders[i] = {
+          ...ord,
+          paymentFlag: 'payment_method_mismatch',
+          paymentFlagReason: flagReason,
+        };
+        flaggedOrders.push(ord.orderNumber);
+        changed = true;
+        appendSecurityLog(store, {
+          category: 'suspicious',
+          eventType: 'RECONCILE_METHOD_MISMATCH',
+          trxId: trx,
+          paymentMethod: orderMethod,
+          submittedAmountBdt: ord.priceBdt,
+          matchedAmountBdt: wrongMethod.amountBdt,
+          orderNumber: ord.orderNumber,
+          userEmail: ord.userEmail,
+          reason: flagReason,
+          source: matchedSource(source),
+          flagged: true,
+        });
+      }
+      continue;
+    }
+
+    const senderConflict =
+      Boolean(ord.senderPhone && matched.senderPhone) &&
+      normalizePhoneNumber(ord.senderPhone, true) &&
+      normalizePhoneNumber(matched.senderPhone, true) &&
+      !phonesMatch(ord.senderPhone, matched.senderPhone);
+
+    if (senderConflict) {
+      if (ord.paymentFlag !== 'sender_mismatch') {
+        const flagReason = `Sender phone mismatch on Order ${ord.orderNumber}: SMS from ${matched.senderPhone} vs customer ${ord.senderPhone}.`;
+        orders[i] = {
+          ...ord,
+          paymentFlag: 'sender_mismatch',
+          paymentFlagReason: flagReason,
+        };
+        store.usedTrxIds[trx] = {
+          trxId: trx,
+          method: orderMethod,
+          orderId: ord.id,
+          orderNumber: ord.orderNumber,
+          userEmail: ord.userEmail,
+          amountBdt: matched.amountBdt,
+          status: 'flagged_mismatch',
+          usedAt: matched.receivedAt || nowIso,
+        };
+        flaggedOrders.push(ord.orderNumber);
+        changed = true;
+        appendSecurityLog(store, {
+          category: 'suspicious',
+          eventType: 'SENDER_PHONE_MISMATCH',
+          trxId: trx,
+          paymentMethod: orderMethod,
+          submittedAmountBdt: ord.priceBdt,
+          matchedAmountBdt: matched.amountBdt,
+          senderPhone: `${ord.senderPhone} vs ${matched.senderPhone}`,
+          orderNumber: ord.orderNumber,
+          userEmail: ord.userEmail,
+          reason: flagReason,
+          source: matchedSource(source),
+          flagged: true,
+        });
+      }
+      continue;
+    }
+
+    if (!amountsMatchExact(matched.amountBdt, ord.priceBdt)) {
+      const isUnder = matched.amountBdt < ord.priceBdt;
+      const nextFlag = isUnder ? 'underpayment_mismatch' : 'overpayment_mismatch';
+      if (ord.paymentFlag !== nextFlag) {
+        const flagReason = `Amount mismatch (${isUnder ? 'underpayment' : 'overpayment'}) on Order ${ord.orderNumber}: received ৳${matched.amountBdt} vs required ৳${ord.priceBdt} BDT.`;
+        orders[i] = {
+          ...ord,
+          paymentFlag: nextFlag,
+          paymentFlagReason: flagReason,
+        };
+        store.usedTrxIds[trx] = {
+          trxId: trx,
+          method: orderMethod,
+          orderId: ord.id,
+          orderNumber: ord.orderNumber,
+          userEmail: ord.userEmail,
+          amountBdt: matched.amountBdt,
+          status: 'flagged_mismatch',
+          usedAt: matched.receivedAt || nowIso,
+        };
+        flaggedOrders.push(ord.orderNumber);
+        changed = true;
+        appendSecurityLog(store, {
+          category: 'suspicious',
+          eventType: isUnder ? 'UNDERPAYMENT_FLAGGED' : 'OVERPAYMENT_FLAGGED',
+          trxId: trx,
+          paymentMethod: orderMethod,
+          submittedAmountBdt: ord.priceBdt,
+          matchedAmountBdt: matched.amountBdt,
+          senderPhone: matched.senderPhone || ord.senderPhone,
+          orderNumber: ord.orderNumber,
+          userEmail: ord.userEmail,
+          reason: flagReason,
+          source: matchedSource(source),
+          flagged: true,
+        });
+      }
+      continue;
+    }
+
+    // Exact verified payment match -> auto-approve Pending order
+    const confirmedAt = ord.confirmedAt || nowIso;
+    matched.usedByOrderId = ord.orderNumber;
+    orders[i] = {
+      ...ord,
+      status: 'Approved',
+      paymentVerified: true,
+      paymentFlag: undefined,
+      paymentFlagReason: undefined,
+      confirmedAt,
+    };
+    store.usedTrxIds[trx] = {
+      trxId: trx,
+      method: orderMethod,
+      orderId: ord.id,
+      orderNumber: ord.orderNumber,
+      userEmail: ord.userEmail,
+      amountBdt: matched.amountBdt,
+      status: 'verified_approved',
+      usedAt: confirmedAt,
+    };
+    approvedOrders.push(ord.orderNumber);
+    changed = true;
+    appendSecurityLog(store, {
+      category: 'successful',
+      eventType: 'SERVER_SMS_VERIFIED',
+      trxId: trx,
+      paymentMethod: orderMethod,
+      submittedAmountBdt: ord.priceBdt,
+      matchedAmountBdt: matched.amountBdt,
+      senderPhone: matched.senderPhone || ord.senderPhone,
+      orderNumber: ord.orderNumber,
+      userEmail: ord.userEmail,
+      reason: `Matched ${matched.source === 'sms_webhook' ? 'SMS webhook' : 'Admin ledger'} receipt (৳${matched.amountBdt} BDT) and approved Order ${ord.orderNumber}.`,
+      source: matchedSource(matched.source || source),
+      flagged: false,
+    });
+  }
+
+  return { changed, approvedOrders, flaggedOrders };
+}
+
+function matchedSource(src) {
+  if (src === 'sms_webhook' || src === 'admin_manual' || src === 'checkout_api' || src === 'orders_api') {
+    return src;
+  }
+  return 'orders_api';
 }

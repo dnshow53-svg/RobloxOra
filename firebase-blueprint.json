@@ -657,6 +657,75 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "VerifiedMfsPayment": {
+      "title": "VerifiedMfsPayment",
+      "description": "Verified Nagad/Rocket incoming payment receipt logged via SMS webhook or Admin Inbox.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "method": {
+          "type": "string",
+          "enum": ["Nagad", "Rocket", "bKash"]
+        },
+        "trxId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9]+$"
+        },
+        "amountBdt": {
+          "type": "number"
+        },
+        "senderPhone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40
+        },
+        "receiverPhone": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 40
+        },
+        "source": {
+          "type": "string",
+          "enum": ["sms_webhook", "admin_manual"]
+        },
+        "usedByOrderId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "receivedAt": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "trxId",
+        "amountBdt",
+        "receiverPhone",
+        "source",
+        "receivedAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -691,6 +760,10 @@
     "/paymentSecurityLogs/{logId}": {
       "schema": { "$ref": "#/entities/PaymentSecurityLog" },
       "description": "Immutable security audit logs for payment verifications and fraud alerts."
+    },
+    "/verifiedPayments/{paymentId}": {
+      "schema": { "$ref": "#/entities/VerifiedMfsPayment" },
+      "description": "Verified Nagad/Rocket incoming payment receipts synchronized for Admin cross-device matching."
     },
     "/publicFeed/{feedId}": {
       "schema": { "$ref": "#/entities/PublicFeedItem" },

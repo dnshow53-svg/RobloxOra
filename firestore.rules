@@ -518,6 +518,57 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidVerifiedPayment(data, paymentId) {
+      return data.keys().hasAll([
+          'id',
+          'method',
+          'trxId',
+          'amountBdt',
+          'receiverPhone',
+          'source',
+          'receivedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'method',
+          'trxId',
+          'amountBdt',
+          'senderPhone',
+          'receiverPhone',
+          'source',
+          'usedByOrderId',
+          'receivedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && data.id == paymentId
+        && isValidId(data.id)
+        && data.method is string
+        && data.method in ['Nagad', 'Rocket', 'bKash']
+        && data.trxId is string
+        && data.trxId.size() >= 6
+        && data.trxId.size() <= 32
+        && data.trxId.matches('^[A-Z0-9]+$')
+        && (data.amountBdt is int || data.amountBdt is float)
+        && data.amountBdt > 0
+        && data.amountBdt <= 10000000
+        && (!('senderPhone' in data) || (data.senderPhone is string && data.senderPhone.size() <= 40))
+        && data.receiverPhone is string
+        && data.receiverPhone.size() >= 5
+        && data.receiverPhone.size() <= 40
+        && data.source is string
+        && data.source in ['sms_webhook', 'admin_manual']
+        && (!('usedByOrderId' in data) || (data.usedByOrderId is string && data.usedByOrderId.size() <= 32))
+        && data.receivedAt is string
+        && data.receivedAt.size() >= 10
+        && data.receivedAt.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Public Storefront Packages (No PII; Admin-only writes)
     match /packages/{packageId} {
       allow get: if isValidId(packageId);
@@ -738,6 +789,35 @@ service cloud.firestore {
 
       allow update: if false;
       allow delete: if false;
+    }
+
+    // Verified MFS Payment Receipts Ledger (01764088123; Admin-only access)
+    match /verifiedPayments/{paymentId} {
+      allow get: if isAdmin() && isValidId(paymentId);
+      allow list: if isAdmin();
+
+      allow create: if isAdmin()
+        && isValidId(paymentId)
+        && isValidVerifiedPayment(incoming(), paymentId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidId(paymentId)
+        && isValidVerifiedPayment(incoming(), paymentId)
+        && incoming().id == existing().id
+        && incoming().trxId == existing().trxId
+        && incoming().method == existing().method
+        && incoming().amountBdt == existing().amountBdt
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'usedByOrderId',
+          'senderPhone',
+          'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(paymentId);
     }
 
     // Store Customer Directory (PII-protected; Admin lists all, customers access own record only)

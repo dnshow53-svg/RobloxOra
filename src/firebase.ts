@@ -32,6 +32,7 @@ import {
   PaymentSecurityLog,
   RegisteredUser,
   RobuxPackage,
+  VerifiedPaymentRecord,
   normalizeOrderStatus,
 } from './data/packages';
 
@@ -1265,6 +1266,161 @@ export function subscribePaymentSecurityLogs(
         }
       }
     );
+}
+
+function mapVerifiedPaymentDoc(docSnap: {
+  id: string;
+  data: () => Record<string, unknown>;
+}): VerifiedPaymentRecord {
+  const d = docSnap.data();
+  const rawMethod = String(d.method || 'Nagad').trim();
+  const method: VerifiedPaymentRecord['method'] =
+    rawMethod === 'Rocket' ? 'Rocket' : rawMethod === 'bKash' ? 'bKash' : 'Nagad';
+  const rawSource = String(d.source || 'admin_manual').trim();
+  const source: VerifiedPaymentRecord['source'] =
+    rawSource === 'sms_webhook' ? 'sms_webhook' : 'admin_manual';
+  return {
+    id: String(d.id || docSnap.id),
+    method,
+    trxId: String(d.trxId || '').trim().toUpperCase(),
+    amountBdt: Number(d.amountBdt || 0),
+    senderPhone:
+      typeof d.senderPhone === 'string' && d.senderPhone.trim()
+        ? d.senderPhone.trim()
+        : undefined,
+    receiverPhone: String(d.receiverPhone || '01764088123').trim() || '01764088123',
+    source,
+    usedByOrderId:
+      typeof d.usedByOrderId === 'string' && d.usedByOrderId.trim()
+        ? d.usedByOrderId.trim()
+        : undefined,
+    receivedAt: String(d.receivedAt || new Date().toISOString()),
+  };
+}
+
+export async function upsertVerifiedPayment(
+  entry: VerifiedPaymentRecord
+): Promise<void> {
+  const cleanTrx = String(entry.trxId || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 32);
+  if (cleanTrx.length < 6) return;
+
+  const safeId = sanitizeDocId(entry.id || `pay-${cleanTrx}`);
+  const path = `verifiedPayments/${safeId}`;
+  const ref = doc(db, 'verifiedPayments', safeId);
+
+  const safeAmount = Math.max(
+    1,
+    Math.min(10000000, Math.round((Number(entry.amountBdt) || 1) * 100) / 100)
+  );
+  const safeSender = entry.senderPhone ? String(entry.senderPhone).trim().slice(0, 40) : '';
+  const safeReceiver =
+    String(entry.receiverPhone || '01764088123').trim().slice(0, 40) || '01764088123';
+  const safeUsedBy = entry.usedByOrderId
+    ? String(entry.usedByOrderId).trim().slice(0, 32)
+    : '';
+  const rawReceivedAt = String(entry.receivedAt || new Date().toISOString()).trim().slice(0, 64);
+  const safeReceivedAt =
+    rawReceivedAt.length >= 10 ? rawReceivedAt : new Date().toISOString();
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        id: safeId,
+        method:
+          entry.method === 'Rocket'
+            ? 'Rocket'
+            : entry.method === 'bKash'
+            ? 'bKash'
+            : 'Nagad',
+        trxId: cleanTrx,
+        amountBdt: safeAmount,
+        ...(safeSender ? { senderPhone: safeSender } : {}),
+        receiverPhone: safeReceiver,
+        source: entry.source === 'sms_webhook' ? 'sms_webhook' : 'admin_manual',
+        ...(safeUsedBy ? { usedByOrderId: safeUsedBy } : {}),
+        receivedAt: safeReceivedAt,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const updates: Record<string, unknown> = {
+        updatedAt: serverTimestamp(),
+      };
+      if (safeUsedBy) {
+        updates.usedByOrderId = safeUsedBy;
+      }
+      if (safeSender) {
+        updates.senderPhone = safeSender;
+      }
+      await updateDoc(ref, updates);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchVerifiedPaymentsFromServer(): Promise<VerifiedPaymentRecord[]> {
+  const path = 'verifiedPayments';
+  try {
+    const snapshot = await getDocsFromServer(collection(db, path));
+    return snapshot.docs
+      .map((docSnap) => mapVerifiedPaymentDoc(docSnap))
+      .filter((p) => Boolean(p.trxId) && p.amountBdt > 0)
+      .sort(
+        (a, b) =>
+          new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime()
+      );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export function subscribeVerifiedPayments(
+  onData: (payments: VerifiedPaymentRecord[]) => void,
+  onError?: (error: Error) => void
+) {
+  const path = 'verifiedPayments';
+  const col = collection(db, path);
+
+  return onSnapshot(
+    col,
+    (snapshot) => {
+      const items: VerifiedPaymentRecord[] = snapshot.docs
+        .map((docSnap) => mapVerifiedPaymentDoc(docSnap))
+        .filter((p) => Boolean(p.trxId) && p.amountBdt > 0)
+        .sort(
+          (a, b) =>
+            new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime()
+        );
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export async function removeVerifiedPaymentFromFirestore(
+  paymentId: string
+): Promise<void> {
+  const safeId = sanitizeDocId(paymentId);
+  const path = `verifiedPayments/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'verifiedPayments', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
 }
 
 export function getStoreUserDocId(email: string): string {

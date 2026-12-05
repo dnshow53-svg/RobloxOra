@@ -33,7 +33,9 @@ export function hasValidImageMagicBytes(buffer: Buffer, ext: string): boolean;
 export function verifyFirebaseGoogleIdToken(idToken: string): Promise<Record<string, unknown> | null>;
 export function verifyFirebaseAdminIdToken(idToken: string): Promise<Record<string, unknown> | null>;
 export function normalizeMethodName(method: string): 'Nagad' | 'Rocket' | 'bKash';
-export function normalizePhoneNumber(rawPhone: string): string;
+export function normalizePhoneNumber(rawPhone: string, allowRocketAccount?: boolean): string;
+export function phonesMatch(phoneA?: string, phoneB?: string): boolean;
+export function amountsMatchExact(amountA: number, amountB: number): boolean;
 export function validateSenderPhone(rawPhone: string): { valid: boolean; normalized: string; error?: string };
 export function validateMfsTrxId(
   method: string,
@@ -91,4 +93,12 @@ export function verifyAndProcessCustomerPayment(
   matchedPayment?: Record<string, any> | null;
   pkg?: Record<string, any> | null;
   error?: string;
+};
+export function reconcilePendingOrdersWithPayments(
+  store: Record<string, any>,
+  source?: string
+): {
+  changed: boolean;
+  approvedOrders: string[];
+  flaggedOrders: string[];
 };

@@ -85,10 +85,12 @@ import {
   fetchStorePackagesFromServer,
   fetchStoreSettingsFromServer,
   fetchStoreUsersFromServer,
+  fetchVerifiedPaymentsFromServer,
   isFirebaseAdminConnected,
   removePublicFeedItem,
   removeStoreOrder,
   removeStorePackage,
+  removeVerifiedPaymentFromFirestore,
   reserveUniqueTrxIdInFirestore,
   saveStoreGroupSettings,
   signInAdminWithGoogle,
@@ -100,11 +102,13 @@ import {
   subscribeStorePackages,
   subscribeStoreSettings,
   subscribeStoreUsers,
+  subscribeVerifiedPayments,
   upsertPaymentSecurityLog,
   upsertPublicFeedItem,
   upsertStoreOrder,
   upsertStorePackage,
   upsertStoreUser,
+  upsertVerifiedPayment,
 } from './firebase';
 import { verifyRobloxMembership } from './utils/robloxApi';
 import { BrandShardLogo, ResilientImage, RobuxMark } from './components/RobuxIcon';
@@ -221,6 +225,80 @@ function mergeRegisteredUserRecords(
     createdAt: earliestCreatedAt || new Date().toISOString(),
     lastSignedInAt: latestSignedInAt || earliestCreatedAt || new Date().toISOString(),
   };
+}
+
+function normalizeClientBdPhone(rawPhone?: string, allowRocketAccount = false): string {
+  if (typeof rawPhone !== 'string') return '';
+  let digits = rawPhone.replace(/\D/g, '');
+  if (digits.startsWith('880') && digits.length >= 13) {
+    digits = `0${digits.slice(3)}`;
+  } else if (digits.startsWith('88') && digits.length >= 12) {
+    digits = digits.slice(2);
+  } else if (digits.startsWith('1') && digits.length === 10) {
+    digits = `0${digits}`;
+  } else if (allowRocketAccount && digits.startsWith('01') && digits.length === 12) {
+    digits = digits.slice(0, 11);
+  }
+  if (/^01[3-9]\d{8}$/.test(digits)) {
+    return digits;
+  }
+  return '';
+}
+
+function clientPhonesMatch(a?: string, b?: string): boolean {
+  const normA = normalizeClientBdPhone(a, true);
+  const normB = normalizeClientBdPhone(b, true);
+  return Boolean(normA && normB && normA === normB);
+}
+
+function clientAmountsMatchExact(a?: number, b?: number): boolean {
+  const numA = Number(a);
+  const numB = Number(b);
+  if (!Number.isFinite(numA) || !Number.isFinite(numB) || numA <= 0 || numB <= 0) {
+    return false;
+  }
+  return Math.round(numA * 100) === Math.round(numB * 100);
+}
+
+function detectClientWallet(raw?: string): 'Nagad' | 'Rocket' | 'bKash' {
+  const lower = String(raw || '').toLowerCase();
+  if (lower.includes('rocket')) return 'Rocket';
+  if (lower.includes('bkash')) return 'bKash';
+  return 'Nagad';
+}
+
+function mergeVerifiedPaymentLists(
+  primary: VerifiedPaymentRecord[],
+  secondary: VerifiedPaymentRecord[],
+  deletedIds?: Set<string>
+): VerifiedPaymentRecord[] {
+  const byKey = new Map<string, VerifiedPaymentRecord>();
+  const addEntry = (entry: VerifiedPaymentRecord) => {
+    if (!entry || !entry.id) return;
+    if (deletedIds?.has(entry.id)) return;
+    const cleanTrx = String(entry.trxId || '').trim().toUpperCase();
+    const key = cleanTrx || entry.id;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, {
+        ...entry,
+        trxId: cleanTrx || entry.trxId,
+      });
+      return;
+    }
+    byKey.set(key, {
+      ...existing,
+      ...entry,
+      trxId: cleanTrx || existing.trxId,
+      senderPhone: entry.senderPhone || existing.senderPhone,
+      usedByOrderId: entry.usedByOrderId || existing.usedByOrderId,
+    });
+  };
+  for (const item of secondary) addEntry(item);
+  for (const item of primary) addEntry(item);
+  return Array.from(byKey.values()).sort(
+    (a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime()
+  );
 }
 
 const FAQ_ITEMS = [
@@ -574,6 +652,10 @@ export default function App() {
   customerTokenRef.current = customerToken;
   const paymentSecurityLogsRef = useRef(paymentSecurityLogs);
   paymentSecurityLogsRef.current = paymentSecurityLogs;
+  const verifiedPaymentsRef = useRef(verifiedPayments);
+  verifiedPaymentsRef.current = verifiedPayments;
+  const inFlightDeletedPaymentIdsRef = useRef<Set<string>>(new Set());
+  const inFlightReconcileOrderIdsRef = useRef<Set<string>>(new Set());
 
   const getAdminAuthHeaders = useCallback((includeJson = true): Record<string, string> => {
     const headers: Record<string, string> = {};
@@ -1248,7 +1330,13 @@ export default function App() {
       }
 
       if (Array.isArray(serverData.verifiedPayments)) {
-        setVerifiedPayments(serverData.verifiedPayments);
+        setVerifiedPayments((prev) =>
+          mergeVerifiedPaymentLists(
+            serverData.verifiedPayments || [],
+            prev,
+            inFlightDeletedPaymentIdsRef.current
+          )
+        );
       }
 
       if (Array.isArray(serverData.paymentSecurityLogs)) {
@@ -1831,11 +1919,12 @@ export default function App() {
     if (!isCloudConnectedRef.current) return;
     setIsSyncingCloud(true);
     try {
-      const [cloudSettings, cloudPkgs, cloudOrders, cloudUsers] = await Promise.all([
+      const [cloudSettings, cloudPkgs, cloudOrders, cloudUsers, cloudVerifiedPayments] = await Promise.all([
         fetchStoreSettingsFromServer().catch(() => null),
         fetchStorePackagesFromServer().catch(() => [] as RobuxPackage[]),
         fetchStoreOrdersFromServer().catch(() => [] as OrderRecord[]),
         fetchStoreUsersFromServer().catch(() => [] as RegisteredUser[]),
+        fetchVerifiedPaymentsFromServer().catch(() => [] as VerifiedPaymentRecord[]),
       ]);
 
       // 1. Group Settings: push dirty/newer local settings first; otherwise adopt cloud settings
@@ -2066,6 +2155,28 @@ export default function App() {
       }
       for (const uPush of usersToPushToCloud) {
         await upsertStoreUser(uPush, { isAdminMode: true }).catch(() => {});
+      }
+
+      // 5. Verified MFS Payment Receipts Ledger: merge Firestore /verifiedPayments with local/API entries
+      const mergedVerified = mergeVerifiedPaymentLists(
+        cloudVerifiedPayments,
+        verifiedPaymentsRef.current,
+        inFlightDeletedPaymentIdsRef.current
+      );
+      setVerifiedPayments(mergedVerified);
+      const cloudVerifiedByKey = new Map(
+        cloudVerifiedPayments.map((cp) => [cp.trxId.trim().toUpperCase() || cp.id, cp])
+      );
+      for (const vp of mergedVerified.slice(0, 120)) {
+        const key = vp.trxId.trim().toUpperCase() || vp.id;
+        const existingCloudVp = cloudVerifiedByKey.get(key);
+        if (
+          !existingCloudVp ||
+          (vp.usedByOrderId && existingCloudVp.usedByOrderId !== vp.usedByOrderId) ||
+          (vp.senderPhone && existingCloudVp.senderPhone !== vp.senderPhone)
+        ) {
+          await upsertVerifiedPayment(vp).catch(() => {});
+        }
       }
     } catch {
       // Handled via handleFirestoreError logs
@@ -2335,12 +2446,185 @@ export default function App() {
       }
     );
 
+    const unsubVerifiedPayments = subscribeVerifiedPayments(
+      (cloudPayments) => {
+        setVerifiedPayments((prev) =>
+          mergeVerifiedPaymentLists(
+            cloudPayments,
+            prev,
+            inFlightDeletedPaymentIdsRef.current
+          )
+        );
+      },
+      (err) => {
+        console.warn('Cloud verified payments subscription warning:', err.message);
+      }
+    );
+
     return () => {
       unsubOrders();
       unsubSecurityLogs();
       unsubUsers();
+      unsubVerifiedPayments();
     };
   }, [isAdmin, isCloudConnected, syncAllToFirestore]);
+
+  // Automatic Admin cross-device reconciliation: match Pending orders with Cloud/SMS verified payments
+  useEffect(() => {
+    if (!isAdmin || verifiedPayments.length === 0 || orders.length === 0) return;
+
+    const pendingCandidates = orders.filter(
+      (ord) =>
+        ord.status === 'Pending' &&
+        !ord.paymentVerified &&
+        !ord.paymentFlag &&
+        Boolean(ord.transactionId?.trim()) &&
+        !inFlightOrderIdsRef.current.has(ord.id) &&
+        !inFlightReconcileOrderIdsRef.current.has(ord.id) &&
+        !inFlightDeletedOrderIdsRef.current.has(ord.id)
+    );
+    if (pendingCandidates.length === 0) return;
+
+    const receiptByTrx = new Map<string, VerifiedPaymentRecord>();
+    for (const vp of verifiedPayments) {
+      const key = vp.trxId.trim().toUpperCase();
+      if (key && !receiptByTrx.has(key)) {
+        receiptByTrx.set(key, vp);
+      }
+    }
+
+    const matches: { order: OrderRecord; receipt: VerifiedPaymentRecord }[] = [];
+    for (const ord of pendingCandidates) {
+      const cleanTrx = String(ord.transactionId || '').trim().toUpperCase();
+      const receipt = receiptByTrx.get(cleanTrx);
+      if (!receipt) continue;
+      if (receipt.usedByOrderId && receipt.usedByOrderId !== ord.orderNumber) {
+        continue;
+      }
+      matches.push({ order: ord, receipt });
+    }
+    if (matches.length === 0) return;
+
+    for (const { order, receipt } of matches) {
+      inFlightReconcileOrderIdsRef.current.add(order.id);
+      void (async () => {
+        try {
+          const orderMethod = detectClientWallet(order.paymentMethod);
+          const methodMatches = orderMethod === receipt.method;
+          const amountMatches = clientAmountsMatchExact(receipt.amountBdt, order.priceBdt);
+          const senderMismatch =
+            Boolean(receipt.senderPhone && order.senderPhone) &&
+            !clientPhonesMatch(receipt.senderPhone, order.senderPhone);
+
+          if (!methodMatches || !amountMatches || senderMismatch) {
+            const reason = !methodMatches
+              ? `Payment method mismatch: Order selected ${orderMethod}, receipt arrived on ${receipt.method}.`
+              : senderMismatch
+              ? `Sender mismatch: Customer entered ${order.senderPhone}, receipt sent from ${receipt.senderPhone}.`
+              : `Amount mismatch: Receipt received ৳${receipt.amountBdt} BDT, order expected ৳${order.priceBdt} BDT.`;
+            const flagCode = !methodMatches
+              ? 'wrong_payment_method'
+              : senderMismatch
+              ? 'sender_phone_mismatch'
+              : Number(receipt.amountBdt) < Number(order.priceBdt)
+              ? 'underpayment_mismatch'
+              : 'overpayment_mismatch';
+
+            const flaggedOrder: OrderRecord = {
+              ...order,
+              paymentVerified: false,
+              paymentFlag: flagCode,
+              paymentFlagReason: reason,
+            };
+
+            setOrders((prev) => {
+              const next = prev.map((o) => (o.id === order.id ? flaggedOrder : o));
+              saveOrders(next);
+              return next;
+            });
+
+            await fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
+              method: 'PATCH',
+              headers: getAdminAuthHeaders(),
+              body: JSON.stringify({
+                paymentVerified: false,
+                paymentFlag: flagCode,
+                paymentFlagReason: reason,
+                adminAction: true,
+              }),
+            }).catch(() => {});
+
+            if (isCloudConnectedRef.current) {
+              await upsertStoreOrder(flaggedOrder).catch(() => {});
+              await reserveUniqueTrxIdInFirestore({
+                trxId: receipt.trxId,
+                method: receipt.method,
+                orderId: flaggedOrder.id,
+                orderNumber: flaggedOrder.orderNumber,
+                userEmail: flaggedOrder.userEmail,
+                amountBdt: flaggedOrder.priceBdt,
+                status: 'flagged_mismatch',
+                usedAt: flaggedOrder.confirmedAt || flaggedOrder.createdAt,
+              }).catch(() => {});
+            }
+            return;
+          }
+
+          const approvedOrder: OrderRecord = {
+            ...order,
+            status: 'Approved',
+            paymentVerified: true,
+            paymentFlag: '',
+            paymentFlagReason: '',
+            senderPhone: order.senderPhone || receipt.senderPhone,
+          };
+          const linkedReceipt: VerifiedPaymentRecord = {
+            ...receipt,
+            usedByOrderId: order.orderNumber,
+          };
+
+          setOrders((prev) => {
+            const next = prev.map((o) => (o.id === order.id ? approvedOrder : o));
+            saveOrders(next);
+            return next;
+          });
+          setVerifiedPayments((prev) =>
+            prev.map((p) => (p.id === receipt.id ? linkedReceipt : p))
+          );
+
+          await fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
+            method: 'PATCH',
+            headers: getAdminAuthHeaders(),
+            body: JSON.stringify({
+              status: 'Approved',
+              paymentVerified: true,
+              paymentFlag: '',
+              paymentFlagReason: '',
+              adminAction: true,
+            }),
+          }).catch(() => {});
+
+          if (isCloudConnectedRef.current) {
+            await upsertStoreOrder(approvedOrder).catch(() => {});
+            await upsertPublicFeedItem(approvedOrder).catch(() => {});
+            await upsertVerifiedPayment(linkedReceipt).catch(() => {});
+            await reserveUniqueTrxIdInFirestore({
+              trxId: receipt.trxId,
+              method: receipt.method,
+              orderId: approvedOrder.id,
+              orderNumber: approvedOrder.orderNumber,
+              userEmail: approvedOrder.userEmail,
+              amountBdt: approvedOrder.priceBdt,
+              status: 'verified_approved',
+              usedAt: approvedOrder.confirmedAt || approvedOrder.createdAt,
+            }).catch(() => {});
+          }
+        } finally {
+          inFlightReconcileOrderIdsRef.current.delete(order.id);
+        }
+      })();
+    }
+  }, [isAdmin, orders, verifiedPayments, getAdminAuthHeaders]);
 
   useEffect(() => {
     if (
@@ -3344,11 +3628,20 @@ export default function App() {
   };
 
   const handleAddVerifiedPayment = async (payload: {
-    method: 'Nagad' | 'Rocket' | 'bKash';
-    trxId: string;
-    amountBdt: number;
+    rawSms?: string;
+    method?: 'Nagad' | 'Rocket' | 'bKash';
+    trxId?: string;
+    amountBdt?: number;
     senderPhone?: string;
-  }): Promise<{ ok: boolean; error?: string; autoApprovedOrder?: string | null }> => {
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    autoApprovedOrder?: string | null;
+    approvedOrders?: string[];
+    flaggedOrders?: string[];
+    flaggedOrder?: string | null;
+    entry?: VerifiedPaymentRecord;
+  }> => {
     try {
       const res = await fetch('/api/payments/ledger', {
         method: 'POST',
@@ -3363,19 +3656,47 @@ export default function App() {
         ? ((await res.json().catch(() => ({}))) as {
             error?: string;
             autoApprovedOrder?: string | null;
+            approvedOrders?: string[];
+            flaggedOrders?: string[];
+            flaggedOrder?: string | null;
+            entry?: VerifiedPaymentRecord;
           })
         : {};
       if (!res.ok) {
         return { ok: false, error: data.error || 'Could not save payment record.' };
       }
+      if (data.entry) {
+        inFlightDeletedPaymentIdsRef.current.delete(data.entry.id);
+        setVerifiedPayments((prev) =>
+          mergeVerifiedPaymentLists(
+            [data.entry!],
+            prev,
+            inFlightDeletedPaymentIdsRef.current
+          )
+        );
+        if (isCloudConnectedRef.current) {
+          await upsertVerifiedPayment(data.entry).catch(() => {});
+        }
+      }
       await syncFromServer();
-      return { ok: true, autoApprovedOrder: data.autoApprovedOrder ?? null };
+      if (isCloudConnectedRef.current && (data.approvedOrders?.length || data.flaggedOrders?.length)) {
+        void syncAllToFirestore();
+      }
+      return {
+        ok: true,
+        autoApprovedOrder: data.autoApprovedOrder ?? null,
+        approvedOrders: data.approvedOrders,
+        flaggedOrders: data.flaggedOrders,
+        flaggedOrder: data.flaggedOrder ?? null,
+        entry: data.entry,
+      };
     } catch {
       return { ok: false, error: 'Network error while saving payment record.' };
     }
   };
 
   const handleDeleteVerifiedPayment = async (id: string) => {
+    inFlightDeletedPaymentIdsRef.current.add(id);
     setVerifiedPayments((prev) => prev.filter((p) => p.id !== id));
     try {
       const res = await fetch(`/api/payments/ledger/${encodeURIComponent(id)}`, {
@@ -3386,7 +3707,11 @@ export default function App() {
     } catch {
       // ignore offline
     }
+    if (isCloudConnectedRef.current) {
+      await removeVerifiedPaymentFromFirestore(id).catch(() => {});
+    }
     await syncFromServer();
+    inFlightDeletedPaymentIdsRef.current.delete(id);
   };
 
   // Shop / Real-Time Roblox API Verification / Checkout Handlers
@@ -4189,7 +4514,11 @@ export default function App() {
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-white/10 pb-6">
               <div>
                 <h1 className="font-display text-3xl font-bold text-white">Marketplace</h1>
-                <p className="text-sm text-zinc-400 mt-1">Browse thousands of premium items and currency packs.</p>
+                <p className="text-sm text-zinc-400 mt-1">
+                  {marketCategory === 'Robux'
+                    ? 'Verified Robux packages delivered via Group Payout after your 15-day hold.'
+                    : 'PC & Mobile game editions and Steam USD Wallet gift codes.'}
+                </p>
               </div>
               <div className="flex flex-wrap items-center gap-3">
                 <div className="relative">
@@ -4228,7 +4557,7 @@ export default function App() {
                     const activeItems = packages.filter((p) => !isLegacyRemovedPackage(p));
                     const count =
                       cat === 'All Games'
-                        ? activeItems.length
+                        ? activeItems.filter((p) => !isRobuxCategory(p.category)).length
                         : activeItems.filter((p) => isRobuxCategory(p.category)).length;
                     return (
                       <button
@@ -4251,11 +4580,14 @@ export default function App() {
 
               {/* Main Item Grid */}
               <div className="lg:col-span-9 space-y-6">
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-                  {packages
+                {(() => {
+                  const activeMarketCat = marketCategory === 'Robux' ? 'Robux' : 'All Games';
+                  const filteredMarketPackages = packages
                     .filter((pkg) => {
                       if (isLegacyRemovedPackage(pkg)) return false;
-                      if (marketCategory === 'Robux' && !isRobuxCategory(pkg.category)) {
+                      if (activeMarketCat === 'Robux') {
+                        if (!isRobuxCategory(pkg.category)) return false;
+                      } else if (isRobuxCategory(pkg.category)) {
                         return false;
                       }
                       if (marketSearch.trim()) {
@@ -4273,8 +4605,24 @@ export default function App() {
                       if (marketSort === 'Price: Low to High') return a.priceBdt - b.priceBdt;
                       if (marketSort === 'Price: High to Low') return b.priceBdt - a.priceBdt;
                       return 0;
-                    })
-                    .map((pkg) => {
+                    });
+
+                  if (filteredMarketPackages.length === 0) {
+                    return (
+                      <div className="rounded-2xl bg-[#130F1A] border border-white/[0.09] p-8 text-center space-y-2">
+                        <p className="text-sm font-medium text-zinc-200">
+                          No {activeMarketCat === 'Robux' ? 'Robux' : 'All Games'} items found.
+                        </p>
+                        <p className="text-xs text-zinc-400">
+                          Try clearing your search or switching sections on the left.
+                        </p>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                      {filteredMarketPackages.map((pkg) => {
                       const cleanImg = sanitizeImage(pkg.image);
                       const hasDiscount = typeof pkg.originalPriceBdt === 'number' && pkg.originalPriceBdt > pkg.priceBdt;
                       const liveAvailable = groupSettings?.availableRobux ?? 25400;
@@ -4358,7 +4706,9 @@ export default function App() {
                         </div>
                       );
                     })}
-                </div>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           </div>

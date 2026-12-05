@@ -75,11 +75,19 @@ interface AdminDashboardProps {
   onUnlockOrderTimer: (orderId: string) => Promise<AdminMutationResult> | void;
   onDeleteOrder: (orderId: string) => void;
   onAddVerifiedPayment: (payload: {
-    method: 'Nagad' | 'Rocket' | 'bKash';
-    trxId: string;
-    amountBdt: number;
+    rawSms?: string;
+    method?: 'Nagad' | 'Rocket' | 'bKash';
+    trxId?: string;
+    amountBdt?: number;
     senderPhone?: string;
-  }) => Promise<{ ok: boolean; error?: string; autoApprovedOrder?: string | null }>;
+  }) => Promise<{
+    ok: boolean;
+    error?: string;
+    autoApprovedOrder?: string | null;
+    approvedOrders?: string[];
+    flaggedOrders?: string[];
+    flaggedOrder?: string | null;
+  }>;
   onDeleteVerifiedPayment: (id: string) => void;
   onRefreshOrders: () => void;
   onSaveGroupSettings: (settings: GroupSettings) => Promise<AdminMutationResult> | void;
@@ -275,10 +283,14 @@ export function AdminDashboard({
   const [isUploadingEditPhoto, setIsUploadingEditPhoto] = useState(false);
 
   // Payment Inbox (01764088123) & Security Audit Log state
+  const [payEntryMode, setPayEntryMode] = useState<'sms' | 'manual'>('sms');
+  const [paySmsMethodHint, setPaySmsMethodHint] = useState<'Auto' | 'Nagad' | 'Rocket'>('Auto');
+  const [payRawSms, setPayRawSms] = useState('');
   const [payMethod, setPayMethod] = useState<'Nagad' | 'Rocket' | 'bKash'>('Nagad');
   const [payTrxId, setPayTrxId] = useState('');
   const [payAmount, setPayAmount] = useState('');
   const [paySender, setPaySender] = useState('');
+  const [isSubmittingPay, setIsSubmittingPay] = useState(false);
   const [payNotice, setPayNotice] = useState<string | null>(null);
   const [payError, setPayError] = useState<string | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
@@ -990,31 +1002,88 @@ export function AdminDashboard({
 
   const handleLogPaymentSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (isSubmittingPay) return;
     setPayError(null);
     setPayNotice(null);
+
+    if (payEntryMode === 'sms') {
+      const trimmedSms = payRawSms.trim();
+      if (trimmedSms.length < 8) {
+        setPayError('Please paste the full Nagad or Rocket SMS receipt received on 01764088123.');
+        return;
+      }
+      setIsSubmittingPay(true);
+      try {
+        const result = await onAddVerifiedPayment({
+          rawSms: trimmedSms,
+          ...(paySmsMethodHint !== 'Auto' ? { method: paySmsMethodHint } : {}),
+        });
+        if (!result.ok) {
+          setPayError(result.error || 'Could not parse SMS receipt.');
+          return;
+        }
+        setPayRawSms('');
+        if (result.approvedOrders && result.approvedOrders.length > 0) {
+          setPayNotice(
+            `SMS receipt extracted & auto-approved Order ${result.approvedOrders.join(', ')}!`
+          );
+        } else if (result.autoApprovedOrder) {
+          setPayNotice(
+            `SMS receipt extracted & auto-approved Order ${result.autoApprovedOrder}!`
+          );
+        } else if (result.flaggedOrder) {
+          setPayNotice(
+            `SMS receipt saved, and Order ${result.flaggedOrder} was flagged for amount/sender/wallet mismatch review.`
+          );
+        } else {
+          setPayNotice(
+            'SMS receipt parsed & saved to 01764088123 Inbox! Customers submitting this TrxID will auto-verify immediately.'
+          );
+        }
+      } finally {
+        setIsSubmittingPay(false);
+      }
+      return;
+    }
+
     const amountNum = Number(payAmount);
     if (!payTrxId.trim() || !amountNum || amountNum <= 0) {
       setPayError('Please enter a valid Transaction ID and positive BDT amount.');
       return;
     }
-    const result = await onAddVerifiedPayment({
-      method: payMethod,
-      trxId: payTrxId.trim(),
-      amountBdt: amountNum,
-      senderPhone: paySender.trim() || undefined,
-    });
-    if (!result.ok) {
-      setPayError(result.error || 'Could not log payment.');
-      return;
+    setIsSubmittingPay(true);
+    try {
+      const result = await onAddVerifiedPayment({
+        method: payMethod,
+        trxId: payTrxId.trim(),
+        amountBdt: amountNum,
+        senderPhone: paySender.trim() || undefined,
+      });
+      if (!result.ok) {
+        setPayError(result.error || 'Could not log payment.');
+        return;
+      }
+      setPayTrxId('');
+      setPayAmount('');
+      setPaySender('');
+      if (result.approvedOrders && result.approvedOrders.length > 0) {
+        setPayNotice(
+          `Payment logged & auto-approved Order ${result.approvedOrders.join(', ')}!`
+        );
+      } else if (result.autoApprovedOrder) {
+        setPayNotice(`Payment logged & auto-approved Order ${result.autoApprovedOrder}!`);
+      } else if (result.flaggedOrder) {
+        setPayNotice(
+          `Payment logged, and Order ${result.flaggedOrder} was flagged for amount/sender/wallet mismatch review.`
+        );
+      } else {
+        setPayNotice(
+          'Payment logged to 01764088123 Inbox! Customers submitting this TrxID will auto-verify immediately.'
+        );
+      }
+    } finally {
+      setIsSubmittingPay(false);
     }
-    setPayTrxId('');
-    setPayAmount('');
-    setPaySender('');
-    setPayNotice(
-      result.autoApprovedOrder
-        ? `Payment logged & auto-approved Order ${result.autoApprovedOrder}!`
-        : 'Payment logged to 01764088123 Inbox! Customers submitting this TrxID will auto-verify immediately.'
-    );
   };
 
   const webhookUrl =
@@ -2081,8 +2150,19 @@ export function AdminDashboard({
                                     />
                                   )}
                                   <div>
-                                    <div className="font-display font-semibold text-zinc-100">
-                                      {pkg.title}
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="font-display font-semibold text-zinc-100">
+                                        {pkg.title}
+                                      </span>
+                                      <span
+                                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold border ${
+                                          pkg.category === 'All Games'
+                                            ? 'bg-sky-500/15 border-sky-400/35 text-sky-300'
+                                            : 'bg-violet-500/15 border-violet-400/35 text-violet-300'
+                                        }`}
+                                      >
+                                        {pkg.category === 'All Games' ? 'All Games' : 'Robux'}
+                                      </span>
                                     </div>
                                     <div className="text-xs text-zinc-400 font-mono tabular-nums mt-0.5">
                                       ৳{pkg.priceBdt} BDT · {pkg.deliveryNote}
@@ -3346,81 +3426,190 @@ export function AdminDashboard({
                   </div>
                 )}
 
+                {(!isCloudConnected || persistenceMode === 'ephemeral-tmp') && (
+                  <div
+                    role="status"
+                    className="rounded-2xl bg-amber-500/[0.08] border border-amber-500/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="flex items-start gap-3">
+                      <Cloud className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
+                      <div className="text-xs space-y-1">
+                        <div className="font-semibold text-amber-200">
+                          {isCloudConnected
+                            ? 'Serverless temporary cache detected — Cloud Database is backing up your receipts'
+                            : 'Connect Cloud Database for cross-device payment receipt sync'}
+                        </div>
+                        <p className="text-amber-300/80">
+                          {isCloudConnected
+                            ? 'Incoming Nagad/Rocket receipts logged here are synced to Cloud Database so Pending customer orders reconcile automatically.'
+                            : 'Without Cloud Database connected, payment receipts and orders on serverless deployments are not retained across container restarts.'}
+                        </p>
+                      </div>
+                    </div>
+                    {!isCloudConnected && (
+                      <button
+                        type="button"
+                        onClick={() => onConnectCloud(true)}
+                        className="inline-flex min-h-[34px] items-center justify-center rounded-full bg-amber-500/20 border border-amber-500/40 px-3.5 py-1 text-xs font-semibold text-amber-100 hover:bg-amber-500/30 whitespace-nowrap shrink-0"
+                      >
+                        Connect Cloud Database
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                   <form
                     onSubmit={(e) => void handleLogPaymentSubmit(e)}
                     className="lg:col-span-5 rounded-2xl bg-[#110E15] border border-white/[0.09] p-6 space-y-4"
                   >
-                    <h3 className="font-display text-base font-semibold text-zinc-100">
-                      Log Payment Received on 01764088123
-                    </h3>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <h3 className="font-display text-base font-semibold text-zinc-100">
+                        Log Payment Received on 01764088123
+                      </h3>
+                    </div>
 
-                    <div>
-                      <label htmlFor="pay-method" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                        Wallet App
-                      </label>
-                      <select
-                        id="pay-method"
-                        value={payMethod}
-                        onChange={(e) => setPayMethod(e.target.value as 'Nagad' | 'Rocket' | 'bKash')}
-                        className="w-full min-h-[42px] rounded-xl bg-[#09070B] border border-white/10 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-[#C9A7BF]"
+                    <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#09070B] border border-white/[0.08] p-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPayEntryMode('sms');
+                          setPayError(null);
+                        }}
+                        className={`min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                          payEntryMode === 'sms'
+                            ? 'bg-[#A67D9A] text-zinc-950'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
                       >
-                        <option value="Nagad">Nagad (01764088123)</option>
-                        <option value="Rocket">Rocket (01764088123)</option>
-                        <option value="bKash">bKash</option>
-                      </select>
+                        Paste SMS Receipt
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPayEntryMode('manual');
+                          setPayError(null);
+                        }}
+                        className={`min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                          payEntryMode === 'manual'
+                            ? 'bg-[#A67D9A] text-zinc-950'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        Manual TrxID
+                      </button>
                     </div>
 
-                    <div>
-                      <label htmlFor="pay-trxid" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                        Transaction ID (TrxID)
-                      </label>
-                      <input
-                        id="pay-trxid"
-                        type="text"
-                        required
-                        value={payTrxId}
-                        onChange={(e) => setPayTrxId(e.target.value)}
-                        placeholder="e.g. 72A94K81M2"
-                        className="w-full min-h-[42px] rounded-xl bg-[#09070B] border border-white/10 px-3.5 py-2 font-mono text-sm text-zinc-100 focus:outline-none focus:border-[#C9A7BF]"
-                      />
-                    </div>
+                    {payEntryMode === 'sms' ? (
+                      <>
+                        <div>
+                          <label htmlFor="pay-sms-method" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                            Wallet Detection
+                          </label>
+                          <select
+                            id="pay-sms-method"
+                            value={paySmsMethodHint}
+                            onChange={(e) =>
+                              setPaySmsMethodHint(e.target.value as 'Auto' | 'Nagad' | 'Rocket')
+                            }
+                            className="w-full min-h-[42px] rounded-xl bg-[#09070B] border border-white/10 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-[#C9A7BF]"
+                          >
+                            <option value="Auto">Auto-detect from SMS (Nagad / Rocket)</option>
+                            <option value="Nagad">Nagad (01764088123)</option>
+                            <option value="Rocket">Rocket (01764088123)</option>
+                          </select>
+                        </div>
 
-                    <div>
-                      <label htmlFor="pay-amount" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                        Amount Received (BDT)
-                      </label>
-                      <input
-                        id="pay-amount"
-                        type="number"
-                        min={1}
-                        required
-                        value={payAmount}
-                        onChange={(e) => setPayAmount(e.target.value)}
-                        placeholder="e.g. 590"
-                        className="w-full min-h-[42px] rounded-xl bg-[#09070B] border border-white/10 px-3.5 py-2 font-mono text-sm text-zinc-100 focus:outline-none focus:border-[#C9A7BF]"
-                      />
-                    </div>
+                        <div>
+                          <label htmlFor="pay-raw-sms" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                            Paste Nagad or Rocket SMS Text
+                          </label>
+                          <textarea
+                            id="pay-raw-sms"
+                            rows={4}
+                            required
+                            value={payRawSms}
+                            onChange={(e) => setPayRawSms(e.target.value)}
+                            placeholder="e.g. Money Received. Amount: Tk 590.00 Sender: 017XXXXXXXX TxnID: 72A94K81M2 Balance: Tk 2450.00"
+                            className="w-full rounded-xl bg-[#09070B] border border-white/10 px-3.5 py-2.5 text-xs leading-relaxed text-zinc-100 focus:outline-none focus:border-[#C9A7BF]"
+                          />
+                          <p className="mt-1.5 text-[11px] text-zinc-400">
+                            Automatically extracts the TrxID, exact received BDT amount, sender number, and matches any Pending order.
+                          </p>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div>
+                          <label htmlFor="pay-method" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                            Wallet App
+                          </label>
+                          <select
+                            id="pay-method"
+                            value={payMethod}
+                            onChange={(e) => setPayMethod(e.target.value as 'Nagad' | 'Rocket' | 'bKash')}
+                            className="w-full min-h-[42px] rounded-xl bg-[#09070B] border border-white/10 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-[#C9A7BF]"
+                          >
+                            <option value="Nagad">Nagad (01764088123)</option>
+                            <option value="Rocket">Rocket (01764088123)</option>
+                            <option value="bKash">bKash</option>
+                          </select>
+                        </div>
 
-                    <div>
-                      <label htmlFor="pay-sender" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                        Sender Number (Optional)
-                      </label>
-                      <input
-                        id="pay-sender"
-                        type="text"
-                        value={paySender}
-                        onChange={(e) => setPaySender(e.target.value)}
-                        placeholder="01XXXXXXXXX"
-                        className="w-full min-h-[42px] rounded-xl bg-[#09070B] border border-white/10 px-3.5 py-2 font-mono text-sm text-zinc-100 focus:outline-none focus:border-[#C9A7BF]"
-                      />
-                    </div>
+                        <div>
+                          <label htmlFor="pay-trxid" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                            Transaction ID (TrxID)
+                          </label>
+                          <input
+                            id="pay-trxid"
+                            type="text"
+                            required
+                            value={payTrxId}
+                            onChange={(e) => setPayTrxId(e.target.value)}
+                            placeholder="e.g. 72A94K81M2"
+                            className="w-full min-h-[42px] rounded-xl bg-[#09070B] border border-white/10 px-3.5 py-2 font-mono text-sm text-zinc-100 focus:outline-none focus:border-[#C9A7BF]"
+                          />
+                        </div>
+
+                        <div>
+                          <label htmlFor="pay-amount" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                            Amount Received (BDT)
+                          </label>
+                          <input
+                            id="pay-amount"
+                            type="number"
+                            min={1}
+                            required
+                            value={payAmount}
+                            onChange={(e) => setPayAmount(e.target.value)}
+                            placeholder="e.g. 590"
+                            className="w-full min-h-[42px] rounded-xl bg-[#09070B] border border-white/10 px-3.5 py-2 font-mono text-sm text-zinc-100 focus:outline-none focus:border-[#C9A7BF]"
+                          />
+                        </div>
+
+                        <div>
+                          <label htmlFor="pay-sender" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                            Sender Number (Optional)
+                          </label>
+                          <input
+                            id="pay-sender"
+                            type="text"
+                            value={paySender}
+                            onChange={(e) => setPaySender(e.target.value)}
+                            placeholder="01XXXXXXXXX"
+                            className="w-full min-h-[42px] rounded-xl bg-[#09070B] border border-white/10 px-3.5 py-2 font-mono text-sm text-zinc-100 focus:outline-none focus:border-[#C9A7BF]"
+                          />
+                        </div>
+                      </>
+                    )}
 
                     <button
                       type="submit"
-                      className="w-full min-h-[44px] rounded-full bg-[#A67D9A] px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-[#B88FA8] transition-colors"
+                      disabled={isSubmittingPay}
+                      className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-full bg-[#A67D9A] px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-[#B88FA8] disabled:opacity-60 transition-colors"
                     >
-                      Save &amp; Match Pending Orders
+                      {isSubmittingPay && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
+                      {payEntryMode === 'sms' ? 'Parse SMS & Match Pending Orders' : 'Save & Match Pending Orders'}
                     </button>
                   </form>
 

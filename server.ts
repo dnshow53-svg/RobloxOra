@@ -8,6 +8,7 @@ import {
   ADMIN_EMAIL,
   OFFICIAL_MFS_NUMBER,
   VALID_STATUSES,
+  amountsMatchExact,
   appendSecurityLog,
   applySecurityHeaders,
   checkRateLimit,
@@ -28,6 +29,8 @@ import {
   normalizePhoneNumber,
   normalizeSecurityDatabaseFields,
   parseMfsSmsStrict,
+  phonesMatch,
+  reconcilePendingOrdersWithPayments,
   resetRateLimit,
   sanitizeUserForClient,
   validateMfsTrxId,
@@ -746,6 +749,10 @@ export async function startServer() {
   // Store read endpoint (strict role & owner scoping; redacts customer passwords, PII, and ledgers)
   app.get('/api/store', (req: Request, res: Response) => {
     store = ensureStoreFile();
+    const reconcileResult = reconcilePendingOrdersWithPayments(store, 'orders_api');
+    if (reconcileResult.changed) {
+      writeStoreFile(store);
+    }
     const adminAuthed = isAdminRequest(req);
     const customerSession = adminAuthed ? null : getCustomerSessionFromRequest(req);
     const view = getPublicStoreView(store, {
@@ -1260,39 +1267,78 @@ export async function startServer() {
     await withPaymentLock(async () => {
       store = ensureStoreFile();
       const body = req.body as {
+        rawSms?: string;
         method?: string;
         trxId?: string;
         amountBdt?: number;
         senderPhone?: string;
       };
-      const method = normalizeMethodName(body.method || 'Nagad');
-      const check = validateMfsTrxId(method, body.trxId || '');
-      const senderCheck = validateSenderPhone(body.senderPhone || '');
-      const amountBdt = Number(body.amountBdt);
-      if (!check.valid) {
-        res.status(400).json({ error: check.error });
-        return;
-      }
-      if (!senderCheck.valid) {
-        res.status(400).json({ error: senderCheck.error });
-        return;
-      }
-      if (!amountBdt || !Number.isFinite(amountBdt) || amountBdt <= 0) {
-        res.status(400).json({ error: 'Amount (BDT) must be greater than 0.' });
-        return;
+      const rawSmsText = typeof body.rawSms === 'string' ? body.rawSms.trim() : '';
+      let method = normalizeMethodName(body.method || 'Nagad');
+      let normalizedTrx = '';
+      let normalizedSender = '';
+      let amountBdt = Number(body.amountBdt);
+      let receiverPhone = OFFICIAL_MFS_NUMBER;
+
+      if (rawSmsText) {
+        const parsedSms = parseMfsSmsStrict(rawSmsText, typeof body.method === 'string' ? body.method : '');
+        if (!parsedSms.ok || !parsedSms.trxId || !parsedSms.amountBdt) {
+          appendSecurityLog(store, {
+            category: parsedSms.suspicious ? 'suspicious' : 'failed',
+            eventType: 'ADMIN_SMS_PARSE_FAILED',
+            trxId: parsedSms.trxId || '',
+            paymentMethod: parsedSms.method || method,
+            matchedAmountBdt: parsedSms.amountBdt,
+            senderPhone: parsedSms.senderPhone,
+            receiverPhone: parsedSms.receiverPhone || OFFICIAL_MFS_NUMBER,
+            reason: parsedSms.error || 'Could not extract Nagad/Rocket TrxID and BDT amount from pasted SMS.',
+            source: 'admin_manual',
+            ip: getClientIp(req),
+            flagged: Boolean(parsedSms.suspicious),
+          });
+          writeStoreFile(store);
+          res.status(400).json({
+            error:
+              parsedSms.error ||
+              'Could not extract TrxID and BDT amount from SMS. Paste the full Nagad/Rocket SMS receipt.',
+          });
+          return;
+        }
+        method = parsedSms.method!;
+        normalizedTrx = parsedSms.trxId;
+        normalizedSender = parsedSms.senderPhone || '';
+        amountBdt = parsedSms.amountBdt;
+        receiverPhone = parsedSms.receiverPhone || OFFICIAL_MFS_NUMBER;
+      } else {
+        const check = validateMfsTrxId(method, body.trxId || '');
+        const senderCheck = validateSenderPhone(body.senderPhone || '');
+        if (!check.valid) {
+          res.status(400).json({ error: check.error });
+          return;
+        }
+        if (!senderCheck.valid) {
+          res.status(400).json({ error: senderCheck.error });
+          return;
+        }
+        if (!amountBdt || !Number.isFinite(amountBdt) || amountBdt <= 0) {
+          res.status(400).json({ error: 'Amount (BDT) must be greater than 0.' });
+          return;
+        }
+        normalizedTrx = check.normalized;
+        normalizedSender = senderCheck.normalized;
       }
 
-      const existing = store.verifiedPayments.find((p) => p.trxId === check.normalized);
+      const existing = store.verifiedPayments.find((p) => p.trxId === normalizedTrx);
       if (existing) {
         appendSecurityLog(store, {
           category: 'duplicate',
           eventType: 'ADMIN_LEDGER_DUPLICATE_TRXID',
-          trxId: check.normalized,
+          trxId: normalizedTrx,
           paymentMethod: method,
           submittedAmountBdt: amountBdt,
           matchedAmountBdt: existing.amountBdt,
-          senderPhone: senderCheck.normalized || undefined,
-          reason: `TrxID ${check.normalized} already exists in verified payment ledger.`,
+          senderPhone: normalizedSender || undefined,
+          reason: `TrxID ${normalizedTrx} already exists in verified payment ledger.`,
           source: 'admin_manual',
           ip: getClientIp(req),
           flagged: true,
@@ -1300,117 +1346,25 @@ export async function startServer() {
         writeStoreFile(store);
         res
           .status(409)
-          .json({ error: `TrxID ${check.normalized} is already in the payment inbox.` });
+          .json({ error: `TrxID ${normalizedTrx} is already in the payment inbox.` });
         return;
       }
 
       const entry: VerifiedMfsPayment = {
         id: `pay-${Date.now()}`,
         method,
-        trxId: check.normalized,
+        trxId: normalizedTrx,
         amountBdt,
-        senderPhone: senderCheck.normalized || undefined,
-        receiverPhone: OFFICIAL_MFS_NUMBER,
+        senderPhone: normalizedSender || undefined,
+        receiverPhone,
         source: 'admin_manual',
         receivedAt: new Date().toISOString(),
       };
 
-      // Check matching Pending order
-      const matchingOrder = store.orders.find(
-        (o) =>
-          o.status === 'Pending' &&
-          (o.transactionId || '').trim().toUpperCase() === entry.trxId &&
-          normalizeMethodName(o.paymentMethod) === entry.method
-      );
-
-      let autoApprovedOrder: string | null = null;
-      if (matchingOrder) {
-        if (entry.amountBdt !== matchingOrder.priceBdt) {
-          const mismatchType =
-            entry.amountBdt < matchingOrder.priceBdt
-              ? 'UNDERPAYMENT_FLAGGED'
-              : 'OVERPAYMENT_FLAGGED';
-          const flagReason = `Amount mismatch on Order ${matchingOrder.orderNumber}: received ৳${entry.amountBdt} vs required ৳${matchingOrder.priceBdt} BDT.`;
-          store.orders = store.orders.map((o) =>
-            o.id === matchingOrder.id
-              ? {
-                  ...o,
-                  paymentFlag:
-                    entry.amountBdt < matchingOrder.priceBdt
-                      ? 'underpayment_mismatch'
-                      : 'overpayment_mismatch',
-                  paymentFlagReason: flagReason,
-                }
-              : o
-          );
-          store.usedTrxIds[entry.trxId] = {
-            trxId: entry.trxId,
-            method: entry.method,
-            orderId: matchingOrder.id,
-            orderNumber: matchingOrder.orderNumber,
-            userEmail: matchingOrder.userEmail,
-            amountBdt: entry.amountBdt,
-            status: 'flagged_mismatch',
-            usedAt: entry.receivedAt,
-          };
-          appendSecurityLog(store, {
-            category: 'suspicious',
-            eventType: mismatchType,
-            trxId: entry.trxId,
-            paymentMethod: entry.method,
-            submittedAmountBdt: matchingOrder.priceBdt,
-            matchedAmountBdt: entry.amountBdt,
-            senderPhone: entry.senderPhone,
-            orderNumber: matchingOrder.orderNumber,
-            userEmail: matchingOrder.userEmail,
-            reason: flagReason,
-            source: 'admin_manual',
-            ip: getClientIp(req),
-            flagged: true,
-          });
-        } else {
-          entry.usedByOrderId = matchingOrder.orderNumber;
-          autoApprovedOrder = matchingOrder.orderNumber;
-          const confirmedAt = matchingOrder.confirmedAt || new Date().toISOString();
-          store.orders = store.orders.map((o) =>
-            o.id === matchingOrder.id
-              ? {
-                  ...o,
-                  status: 'Approved',
-                  paymentVerified: true,
-                  paymentFlag: undefined,
-                  paymentFlagReason: undefined,
-                  confirmedAt,
-                }
-              : o
-          );
-          store.usedTrxIds[entry.trxId] = {
-            trxId: entry.trxId,
-            method: entry.method,
-            orderId: matchingOrder.id,
-            orderNumber: matchingOrder.orderNumber,
-            userEmail: matchingOrder.userEmail,
-            amountBdt: entry.amountBdt,
-            status: 'verified_approved',
-            usedAt: confirmedAt,
-          };
-          appendSecurityLog(store, {
-            category: 'successful',
-            eventType: 'ADMIN_LEDGER_AUTO_APPROVED',
-            trxId: entry.trxId,
-            paymentMethod: entry.method,
-            submittedAmountBdt: matchingOrder.priceBdt,
-            matchedAmountBdt: entry.amountBdt,
-            senderPhone: entry.senderPhone,
-            orderNumber: matchingOrder.orderNumber,
-            userEmail: matchingOrder.userEmail,
-            reason: `Admin logged ৳${entry.amountBdt} BDT matching Order ${matchingOrder.orderNumber}.`,
-            source: 'admin_manual',
-            ip: getClientIp(req),
-            flagged: false,
-          });
-        }
-      } else {
+      store.verifiedPayments = [entry, ...store.verifiedPayments];
+      const reconciled = reconcilePendingOrdersWithPayments(store, 'admin_manual');
+      const matchedOrderNow = reconciled.approvedOrders.length > 0 || reconciled.flaggedOrders.length > 0;
+      if (!matchedOrderNow) {
         appendSecurityLog(store, {
           category: 'successful',
           eventType: 'ADMIN_LEDGER_RECORDED',
@@ -1425,9 +1379,14 @@ export async function startServer() {
         });
       }
 
-      store.verifiedPayments = [entry, ...store.verifiedPayments];
       writeStoreFile(store);
-      res.status(201).json({ entry, autoApprovedOrder });
+      res.status(201).json({
+        entry,
+        autoApprovedOrder: reconciled.approvedOrders[0] ?? null,
+        approvedOrders: reconciled.approvedOrders,
+        flaggedOrders: reconciled.flaggedOrders,
+        flaggedOrder: reconciled.flaggedOrders[0] ?? null,
+      });
     });
   });
 
@@ -1539,7 +1498,7 @@ export async function startServer() {
           res.status(400).json({ error: trxCheck.error || 'Invalid structured webhook payload.' });
           return;
         }
-        if (rcv && rcv !== normalizePhoneNumber(OFFICIAL_MFS_NUMBER)) {
+        if (rcv && normalizePhoneNumber(rcv, true) !== normalizePhoneNumber(OFFICIAL_MFS_NUMBER, true)) {
           appendSecurityLog(store, {
             category: 'suspicious',
             eventType: 'WEBHOOK_RECEIVER_MISMATCH',
@@ -1560,7 +1519,7 @@ export async function startServer() {
           method: payMethod,
           trxId: trxCheck.normalized,
           amountBdt: amt,
-          senderPhone: normalizePhoneNumber(body.senderPhone || '') || undefined,
+          senderPhone: normalizePhoneNumber(body.senderPhone || '', true) || undefined,
           receiverPhone: OFFICIAL_MFS_NUMBER,
         };
       }
@@ -1620,10 +1579,11 @@ export async function startServer() {
       let autoApprovedOrder: string | null = null;
       let flagged = false;
       if (matchingOrder) {
-        const senderConflict =
-          Boolean(matchingOrder.senderPhone && entry.senderPhone) &&
-          normalizePhoneNumber(matchingOrder.senderPhone || '') !==
-            normalizePhoneNumber(entry.senderPhone || '');
+        const senderConflict = Boolean(
+          matchingOrder.senderPhone &&
+            entry.senderPhone &&
+            !phonesMatch(matchingOrder.senderPhone, entry.senderPhone)
+        );
 
         if (senderConflict) {
           flagged = true;
@@ -1648,7 +1608,7 @@ export async function startServer() {
             ip: clientIp,
             flagged: true,
           });
-        } else if (entry.amountBdt !== matchingOrder.priceBdt) {
+        } else if (!amountsMatchExact(entry.amountBdt, matchingOrder.priceBdt)) {
           flagged = true;
           const isUnder = entry.amountBdt < matchingOrder.priceBdt;
           const flagReason = `Amount mismatch (${isUnder ? 'underpayment' : 'overpayment'}) on Order ${matchingOrder.orderNumber}: SMS ৳${entry.amountBdt} vs expected ৳${matchingOrder.priceBdt} BDT.`;
