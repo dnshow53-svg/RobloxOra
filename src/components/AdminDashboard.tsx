@@ -12,9 +12,11 @@ import {
   LayoutDashboard,
   Loader2,
   LogOut,
+  Mail,
   Package,
   PackagePlus,
   Pencil,
+  Phone,
   RefreshCw,
   Search,
   Settings,
@@ -25,6 +27,7 @@ import {
   Smartphone,
   Trash2,
   User,
+  Users,
   Wallet,
   X,
   XCircle,
@@ -82,7 +85,8 @@ interface AdminDashboardProps {
   onSaveGroupSettings: (settings: GroupSettings) => Promise<AdminMutationResult> | void;
 }
 
-type AdminTab = 'overview' | 'packages' | 'orders' | 'payments' | 'group';
+type AdminTab = 'overview' | 'packages' | 'orders' | 'users' | 'payments' | 'group';
+type UserDirectoryFilter = 'all' | 'google' | 'email' | 'phone' | 'verified' | 'ordered';
 type ChartRange = '1D' | '1W' | '1M' | '6M' | '1Y';
 type RevenueWindow = 'All' | '6M' | '30D' | '7D';
 
@@ -241,6 +245,10 @@ export function AdminDashboard({
 
   const [orderFilter, setOrderFilter] = useState<'All' | OrderStatus>('All');
   const [orderSearch, setOrderSearch] = useState('');
+  const [userSearch, setUserSearch] = useState('');
+  const [userFilter, setUserFilter] = useState<UserDirectoryFilter>('all');
+  const [copiedUserEmail, setCopiedUserEmail] = useState<string | null>(null);
+  const [userSyncNotice, setUserSyncNotice] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState<string | null>(null);
   const [orderWarningLocalOnly, setOrderWarningLocalOnly] = useState(false);
   const [pkgNotice, setPkgNotice] = useState<string | null>(null);
@@ -560,6 +568,168 @@ export function AdminDashboard({
     return map;
   }, [users]);
 
+  const enrichedUsers = useMemo(() => {
+    const deduped = new Map<string, RegisteredUser>();
+    for (const rawUser of users) {
+      const emailKey = (rawUser.email || '').trim().toLowerCase();
+      if (!emailKey) continue;
+      const existing = deduped.get(emailKey);
+      if (!existing) {
+        deduped.set(emailKey, rawUser);
+      } else {
+        const existingTs = Math.max(
+          existing.updatedAtMs || 0,
+          new Date(existing.lastSignedInAt || existing.createdAt || 0).getTime() || 0
+        );
+        const rawTs = Math.max(
+          rawUser.updatedAtMs || 0,
+          new Date(rawUser.lastSignedInAt || rawUser.createdAt || 0).getTime() || 0
+        );
+        const primary = rawTs >= existingTs ? rawUser : existing;
+        const secondary = primary === rawUser ? existing : rawUser;
+        deduped.set(emailKey, {
+          ...secondary,
+          ...primary,
+          phone: primary.phone || secondary.phone || '',
+          avatar: primary.avatar || secondary.avatar || '',
+          authMethod: primary.authMethod || secondary.authMethod,
+          verificationTimer: primary.verificationTimer || secondary.verificationTimer,
+        });
+      }
+    }
+
+    const ordersByEmail = new Map<string, OrderRecord[]>();
+    for (const ord of orders) {
+      const emailKey = (ord.userEmail || '').trim().toLowerCase();
+      if (!emailKey) continue;
+      const list = ordersByEmail.get(emailKey);
+      if (list) list.push(ord);
+      else ordersByEmail.set(emailKey, [ord]);
+    }
+
+    return Array.from(deduped.values())
+      .map((u) => {
+        const emailKey = u.email.trim().toLowerCase();
+        const userOrders = ordersByEmail.get(emailKey) || [];
+        const orderPhoneFallback =
+          userOrders.find((o) => o.userPhone && o.userPhone.trim())?.userPhone?.trim() ||
+          userOrders.find((o) => o.senderPhone && o.senderPhone.trim())?.senderPhone?.trim() ||
+          '';
+        const displayPhone = (u.phone || '').trim() || orderPhoneFallback;
+
+        let robloxUsername = u.verificationTimer?.robloxUsername?.trim() || '';
+        let robloxVerified = Boolean(u.verificationTimer?.isGroupVerified);
+        let unlockAtMs = u.verificationTimer?.unlockAtMs || 0;
+
+        if (!robloxUsername && u.verifiedRobloxTimers) {
+          const timerEntries = Object.values(u.verifiedRobloxTimers)
+            .filter((t) => t && t.robloxUsername && t.robloxUsername.trim())
+            .sort((a, b) => (b.verifiedAtMs || 0) - (a.verifiedAtMs || 0));
+          const preferred = timerEntries.find((t) => t.isGroupVerified) || timerEntries[0];
+          if (preferred) {
+            robloxUsername = preferred.robloxUsername.trim();
+            robloxVerified = Boolean(preferred.isGroupVerified);
+            unlockAtMs = preferred.unlockAtMs || 0;
+          }
+        }
+
+        if (!robloxUsername) {
+          const orderWithRoblox = userOrders.find(
+            (o) =>
+              o.status !== 'Cancelled' &&
+              o.robloxUsername &&
+              o.robloxUsername.trim() &&
+              o.robloxUsername.trim() !== 'Verified Member'
+          );
+          if (orderWithRoblox) {
+            robloxUsername = orderWithRoblox.robloxUsername.trim();
+            robloxVerified = true;
+            unlockAtMs = orderWithRoblox.unlockAtMs || 0;
+          }
+        }
+
+        const nonCancelledOrders = userOrders.filter((o) => o.status !== 'Cancelled');
+        const paidOrders = nonCancelledOrders.filter(
+          (o) =>
+            o.status === 'Approved' ||
+            o.status === 'Completed' ||
+            Boolean(o.transactionId)
+        );
+        const totalSpentBdt = nonCancelledOrders
+          .filter((o) => o.status === 'Approved' || o.status === 'Completed')
+          .reduce((sum, o) => sum + (Number(o.priceBdt) || 0), 0);
+        const totalRobuxOrdered = paidOrders.reduce(
+          (sum, o) => sum + (Number(o.robuxAmount) || 0),
+          0
+        );
+
+        const authMethod: 'google' | 'email' =
+          u.authMethod || (!(u.phone || '').trim() ? 'google' : 'email');
+
+        return {
+          ...u,
+          displayPhone,
+          phoneFromOrderOnly: !(u.phone || '').trim() && Boolean(orderPhoneFallback),
+          authMethod,
+          robloxUsername,
+          robloxVerified,
+          unlockAtMs,
+          orderCount: nonCancelledOrders.length,
+          paidOrderCount: paidOrders.length,
+          totalSpentBdt,
+          totalRobuxOrdered,
+          lastActivityIso: u.lastSignedInAt || u.createdAt,
+        };
+      })
+      .sort(
+        (a, b) =>
+          new Date(b.lastActivityIso || b.createdAt).getTime() -
+          new Date(a.lastActivityIso || a.createdAt).getTime()
+      );
+  }, [users, orders]);
+
+  const customerDirectoryStats = useMemo(() => {
+    let withPhone = 0;
+    let googleCount = 0;
+    let emailCount = 0;
+    let verifiedCount = 0;
+    let orderedCount = 0;
+    for (const u of enrichedUsers) {
+      if (u.displayPhone) withPhone += 1;
+      if (u.authMethod === 'google') googleCount += 1;
+      else emailCount += 1;
+      if (u.robloxVerified) verifiedCount += 1;
+      if (u.orderCount > 0) orderedCount += 1;
+    }
+    return {
+      total: enrichedUsers.length,
+      withPhone,
+      googleCount,
+      emailCount,
+      verifiedCount,
+      orderedCount,
+    };
+  }, [enrichedUsers]);
+
+  const filteredUsers = useMemo(() => {
+    const q = userSearch.trim().toLowerCase();
+    return enrichedUsers.filter((u) => {
+      if (userFilter === 'google' && u.authMethod !== 'google') return false;
+      if (userFilter === 'email' && u.authMethod !== 'email') return false;
+      if (userFilter === 'phone' && !u.displayPhone) return false;
+      if (userFilter === 'verified' && !u.robloxVerified) return false;
+      if (userFilter === 'ordered' && u.orderCount === 0) return false;
+      if (!q) return true;
+      return (
+        u.name.toLowerCase().includes(q) ||
+        u.email.toLowerCase().includes(q) ||
+        u.displayPhone.toLowerCase().includes(q) ||
+        u.robloxUsername.toLowerCase().includes(q) ||
+        u.id.toLowerCase().includes(q)
+      );
+    });
+  }, [enrichedUsers, userFilter, userSearch]);
+
   const formatWaitRemaining = (ord: OrderRecord): string | null => {
     if (typeof ord.unlockAtMs !== 'number' || ord.unlockAtMs <= 0) return null;
     const secsLeft = Math.max(0, Math.ceil((ord.unlockAtMs - nowMs) / 1000));
@@ -656,14 +826,15 @@ export function AdminDashboard({
 
     setPkgError(null);
     const cat = productCategory.trim() || 'Robux';
-    const titleVal = productCustomTitle.trim() || (robux > 0 ? `${robux.toLocaleString()} Robux` : 'Roblox Item');
+    const titleVal = productCustomTitle.trim() || (robux > 0 ? `${robux.toLocaleString()} Robux` : 'Store Item');
+    const isRobux = cat.toLowerCase() === 'robux';
     const newPkg: RobuxPackage = {
       id: `pkg-${Date.now()}`,
-      robux: robux > 0 ? robux : 400,
+      robux: isRobux ? (robux > 0 ? robux : 400) : (robux > 0 ? robux : 1),
       title: titleVal,
       tierLabel: cat,
       priceBdt: bdt,
-      deliveryNote: bonusTag.trim() || 'Instant Delivery',
+      deliveryNote: bonusTag.trim() || (isRobux ? 'Group Payout' : 'Instant Delivery'),
       image: sanitizeImage(productImage),
       category: cat,
     };
@@ -858,6 +1029,7 @@ export function AdminDashboard({
     { id: 'overview', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'packages', label: 'Packages', icon: Package, count: packages.length },
     { id: 'orders', label: 'Orders', icon: ShoppingBag, count: orders.length, alertCount: securityStats.flaggedOrders },
+    { id: 'users', label: 'Users', icon: Users, count: customerDirectoryStats.total },
     { id: 'payments', label: 'Payment Inbox', icon: Wallet, count: verifiedPayments.length, alertCount: securityStats.suspicious + securityStats.duplicate },
     { id: 'group', label: 'Stock & Group', icon: SlidersHorizontal },
   ];
@@ -870,7 +1042,7 @@ export function AdminDashboard({
 
   const handleSwitchTab = (tab: AdminTab) => {
     setActiveTab(tab);
-    if (tab === 'orders' || tab === 'payments') {
+    if (tab === 'orders' || tab === 'payments' || tab === 'users') {
       onRefreshOrders();
     }
     if (tab === 'group') {
@@ -1074,6 +1246,7 @@ export function AdminDashboard({
                     { id: 'overview', label: 'Overview' },
                     { id: 'packages', label: `Packages (${packages.length})` },
                     { id: 'orders', label: `Orders (${orders.length})` },
+                    { id: 'users', label: `Users (${customerDirectoryStats.total})` },
                     { id: 'payments', label: `Inbox (${verifiedPayments.length})` },
                     { id: 'group', label: 'Settings' },
                   ] as const
@@ -1247,12 +1420,19 @@ export function AdminDashboard({
                         <div className="font-display text-3xl sm:text-[34px] font-semibold tracking-tight text-zinc-100 font-mono tabular-nums">
                           ৳ {revenueStats.displayBdt.toLocaleString()}
                         </div>
-                        <p className="text-[11px] text-zinc-400 mt-1">
-                          {revenueStats.orderCount} active {revenueStats.orderCount === 1 ? 'order' : 'orders'} ·{' '}
-                          {revenueStats.confirmedBdt > 0
-                            ? 'Approved & completed payouts'
-                            : 'Includes waiting & pending pipeline'}
-                        </p>
+                        <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
+                          <span>
+                            {revenueStats.orderCount} active {revenueStats.orderCount === 1 ? 'order' : 'orders'} ·{' '}
+                            {customerDirectoryStats.total} {customerDirectoryStats.total === 1 ? 'customer' : 'customers'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleSwitchTab('users')}
+                            className="font-medium text-[#C9A7BF] hover:text-white transition-colors whitespace-nowrap"
+                          >
+                            View Users →
+                          </button>
+                        </div>
                       </div>
                     </div>
 
@@ -1717,16 +1897,12 @@ export function AdminDashboard({
                       </label>
                       <select
                         id="adm-cat"
-                        value={productCategory}
+                        value={productCategory === 'All Games' ? 'All Games' : 'Robux'}
                         onChange={(e) => setProductCategory(e.target.value)}
                         className="w-full min-h-[42px] rounded-xl bg-[#09070B] border border-white/10 px-3.5 py-2 text-sm text-zinc-100 focus:outline-none focus:border-[#C9A7BF]"
                       >
                         <option value="Robux">Robux (Roblox Vault)</option>
-                        <option value="BloxFruits">BloxFruits</option>
-                        <option value="MM2">MM2 (Murder Mystery 2)</option>
-                        <option value="BloxFruit Physical Fruit">BloxFruit Physical Fruit</option>
-                        <option value="Rivals">Rivals</option>
-                        <option value="Gift Card's">Gift Card's</option>
+                        <option value="All Games">All Games (PC, Mobile &amp; Steam)</option>
                       </select>
                     </div>
 
@@ -1961,16 +2137,12 @@ export function AdminDashboard({
                                     />
                                     <select
                                       aria-label="Edit item category"
-                                      value={editCategory}
+                                      value={editCategory === 'All Games' ? 'All Games' : 'Robux'}
                                       onChange={(e) => setEditCategory(e.target.value)}
                                       className="min-h-[36px] rounded-lg bg-[#09070B] border border-white/15 px-2.5 py-1 text-xs text-zinc-100"
                                     >
                                       <option value="Robux">Robux</option>
-                                      <option value="BloxFruits">BloxFruits</option>
-                                      <option value="MM2">MM2</option>
-                                      <option value="BloxFruit Physical Fruit">BloxFruit Physical Fruit</option>
-                                      <option value="Rivals">Rivals</option>
-                                      <option value="Gift Card's">Gift Card's</option>
+                                      <option value="All Games">All Games</option>
                                     </select>
                                   </div>
                                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
@@ -2618,6 +2790,464 @@ export function AdminDashboard({
                                       <Trash2 className="w-3 h-3" aria-hidden="true" />
                                       Delete
                                     </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* TAB: USERS (Customer Directory: Sign-In Count, Phone Numbers, Gmail, Roblox & Orders) */}
+            {activeTab === 'users' && (
+              <div className="rounded-2xl bg-[#110E15] border border-white/[0.09] p-6 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <h3 className="font-display text-base sm:text-lg font-semibold text-zinc-100">
+                        Signed-In Customers Directory
+                      </h3>
+                      <span className="inline-flex items-center gap-1.5 rounded-md bg-[#2C212C] border border-[#C9A7BF]/35 px-2.5 py-0.5 font-mono text-xs font-semibold text-[#E6C7DC] tabular-nums">
+                        <Users className="w-3.5 h-3.5 text-[#C9A7BF]" aria-hidden="true" />
+                        {customerDirectoryStats.total} Total {customerDirectoryStats.total === 1 ? 'Customer' : 'Customers'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-zinc-400 mt-1">
+                      View everyone who created an account or signed in on RobuxOra, including their name, Gmail, phone number, Roblox username, and purchase history.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onRefreshOrders();
+                      setUserSyncNotice('Synced customer directory with server & Cloud.');
+                      setTimeout(() => setUserSyncNotice(null), 3500);
+                    }}
+                    className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-full bg-white/[0.06] border border-white/10 px-4 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/10 transition-colors self-start sm:self-auto shrink-0"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isSyncingCloud ? 'animate-spin text-[#C9A7BF]' : ''}`}
+                      aria-hidden="true"
+                    />
+                    Refresh Users
+                  </button>
+                </div>
+
+                {userSyncNotice && (
+                  <div
+                    role="status"
+                    className="flex items-center justify-between gap-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-3.5 py-2 text-xs font-medium text-emerald-300"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      {userSyncNotice}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setUserSyncNotice(null)}
+                      className="text-[11px] text-emerald-200/80 hover:text-white"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+
+                {!isCloudConnected && (
+                  <div
+                    role="status"
+                    className="rounded-xl bg-amber-500/[0.09] border border-amber-400/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-200"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
+                      <div>
+                        <p className="font-semibold text-amber-100">
+                          Connect Cloud Database to see live sign-ins from all phones &amp; browsers
+                        </p>
+                        <p className="text-[11px] text-amber-100/80 mt-0.5">
+                          Right now this device may only show customers stored locally. Click Connect Cloud Database to pull every customer signup &amp; Google sign-in across devices.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onConnectCloud(Boolean(connectedCloudEmail))}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-amber-400 px-3.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-300 whitespace-nowrap shrink-0"
+                    >
+                      <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+                      {connectedCloudEmail ? 'Switch Google Account' : 'Connect Cloud Database'}
+                    </button>
+                  </div>
+                )}
+
+                {/* Summary Stats Strip */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="rounded-xl bg-[#0D0A11] border border-white/[0.08] p-3.5">
+                    <div className="text-[11px] text-zinc-400">Total Signed-In Users</div>
+                    <div className="mt-1 font-display text-2xl font-semibold text-zinc-100 font-mono tabular-nums">
+                      {customerDirectoryStats.total}
+                    </div>
+                    <div className="text-[11px] text-[#C9A7BF] mt-0.5">
+                      Registered &amp; Google accounts
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#0D0A11] border border-white/[0.08] p-3.5">
+                    <div className="text-[11px] text-zinc-400">With Phone Number</div>
+                    <div className="mt-1 font-display text-2xl font-semibold text-zinc-100 font-mono tabular-nums">
+                      {customerDirectoryStats.withPhone}
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5">
+                      Contact numbers saved
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#0D0A11] border border-white/[0.08] p-3.5">
+                    <div className="text-[11px] text-zinc-400">Sign-In Methods</div>
+                    <div className="mt-1 font-display text-lg sm:text-xl font-semibold text-zinc-100 font-mono tabular-nums">
+                      {customerDirectoryStats.googleCount}G · {customerDirectoryStats.emailCount}E
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5">
+                      {customerDirectoryStats.googleCount} Google · {customerDirectoryStats.emailCount} Gmail/Pass
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#0D0A11] border border-white/[0.08] p-3.5">
+                    <div className="text-[11px] text-zinc-400">Roblox &amp; Buyers</div>
+                    <div className="mt-1 font-display text-2xl font-semibold text-emerald-400 font-mono tabular-nums">
+                      {customerDirectoryStats.orderedCount}
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5">
+                      {customerDirectoryStats.verifiedCount} Roblox verified
+                    </div>
+                  </div>
+                </div>
+
+                {/* Search + Filter Controls */}
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div className="relative flex-1 max-w-md">
+                    <Search
+                      className="w-3.5 h-3.5 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="text"
+                      value={userSearch}
+                      onChange={(e) => setUserSearch(e.target.value)}
+                      placeholder="Search by name, Gmail, phone number, Roblox..."
+                      aria-label="Search customers by name, Gmail, phone number, or Roblox username"
+                      className="w-full min-h-[38px] rounded-xl bg-[#09070B] border border-white/15 pl-9 pr-4 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#C9A7BF]"
+                    />
+                  </div>
+
+                  <div className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-[#09070B] border border-white/[0.08] p-1">
+                    {(
+                      [
+                        { id: 'all', label: `All (${customerDirectoryStats.total})` },
+                        { id: 'google', label: `Google (${customerDirectoryStats.googleCount})` },
+                        { id: 'email', label: `Gmail/Pass (${customerDirectoryStats.emailCount})` },
+                        { id: 'phone', label: `Has Phone (${customerDirectoryStats.withPhone})` },
+                        { id: 'verified', label: `Roblox Verified (${customerDirectoryStats.verifiedCount})` },
+                        { id: 'ordered', label: `Buyers (${customerDirectoryStats.orderedCount})` },
+                      ] as const
+                    ).map((opt) => {
+                      const active = userFilter === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setUserFilter(opt.id)}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-[#2C212C] text-white border border-[#C9A7BF]/35'
+                              : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {filteredUsers.length === 0 ? (
+                  <div className="rounded-xl bg-[#09070B] border border-white/[0.08] p-8 text-center space-y-2">
+                    <Users className="w-6 h-6 text-zinc-500 mx-auto" aria-hidden="true" />
+                    <p className="text-sm font-medium text-zinc-200">
+                      {enrichedUsers.length === 0
+                        ? 'No customers have signed in yet.'
+                        : 'No customers match your search or filter.'}
+                    </p>
+                    <p className="text-xs text-zinc-400 max-w-md mx-auto">
+                      {enrichedUsers.length === 0
+                        ? 'When anyone creates an account or signs in with Google on your website, their full details, Gmail, and phone number will appear here.'
+                        : 'Try clearing the search query or switching back to the All filter.'}
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    {/* Mobile & Tablet Customer Cards */}
+                    <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                      {filteredUsers.map((entry, idx) => {
+                        const avatarSrc = entry.avatar ? sanitizeImageUrl(entry.avatar, '') : '';
+                        const initial = (entry.name || entry.email || 'U')[0]?.toUpperCase() || 'U';
+                        return (
+                          <div
+                            key={entry.id || entry.email}
+                            className="rounded-xl bg-[#0D0A11] border border-white/[0.09] p-4 space-y-3"
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex items-center gap-3 min-w-0">
+                                {avatarSrc ? (
+                                  <img
+                                    src={avatarSrc}
+                                    alt={entry.name}
+                                    className="h-10 w-10 rounded-full object-cover border border-[#C9A7BF]/35 shrink-0"
+                                  />
+                                ) : (
+                                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[#241B29] border border-[#C9A7BF]/30 text-sm font-semibold text-[#E6C7DC] shrink-0">
+                                    {initial}
+                                  </div>
+                                )}
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2">
+                                    <span className="font-mono text-[10px] text-zinc-500">
+                                      #{idx + 1}
+                                    </span>
+                                    <span className="text-sm font-semibold text-zinc-100 truncate">
+                                      {entry.name}
+                                    </span>
+                                  </div>
+                                  <div className="mt-0.5 text-[11px] font-medium text-zinc-400">
+                                    {entry.authMethod === 'google' ? 'Google Sign-In' : 'Gmail & Password'}
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="text-right font-mono tabular-nums shrink-0">
+                                <div className="text-xs font-semibold text-zinc-100">
+                                  ৳{entry.totalSpentBdt.toLocaleString()}
+                                </div>
+                                <div className="text-[10px] text-zinc-400">
+                                  {entry.orderCount} {entry.orderCount === 1 ? 'order' : 'orders'}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="space-y-1.5 text-xs border-t border-white/[0.06] pt-2.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="inline-flex items-center gap-1.5 text-zinc-300 min-w-0 truncate">
+                                  <Mail className="w-3.5 h-3.5 text-[#C9A7BF] shrink-0" aria-hidden="true" />
+                                  <span className="truncate">{entry.email}</span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard.writeText(entry.email).catch(() => {});
+                                    setCopiedUserEmail(entry.email);
+                                    setTimeout(() => setCopiedUserEmail(null), 2000);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 bg-white/[0.06] hover:bg-white/10 shrink-0"
+                                >
+                                  {copiedUserEmail === entry.email ? (
+                                    <>
+                                      <Check className="w-3 h-3 text-emerald-400" aria-hidden="true" />
+                                      Copied
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3 h-3" aria-hidden="true" />
+                                      Copy
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="inline-flex items-center gap-1.5 font-mono text-zinc-200">
+                                  <Phone className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                                  {entry.displayPhone ? (
+                                    <span>{entry.displayPhone}</span>
+                                  ) : (
+                                    <span className="font-sans text-zinc-500">No phone number saved</span>
+                                  )}
+                                </span>
+                                {entry.phoneFromOrderOnly && (
+                                  <span className="text-[10px] text-zinc-400">via order</span>
+                                )}
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="inline-flex items-center gap-1.5 text-zinc-300">
+                                  <User className="w-3.5 h-3.5 text-zinc-400 shrink-0" aria-hidden="true" />
+                                  {entry.robloxUsername ? (
+                                    <span>
+                                      Roblox:{' '}
+                                      <strong className="text-zinc-100">{entry.robloxUsername}</strong>
+                                    </span>
+                                  ) : (
+                                    <span className="text-zinc-500">Roblox not linked yet</span>
+                                  )}
+                                </span>
+                                {entry.robloxVerified && (
+                                  <span className="text-[10px] font-semibold text-emerald-400">
+                                    Verified
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2 text-[10px] text-zinc-500">
+                              <span>
+                                Joined: {new Date(entry.createdAt).toLocaleDateString()}
+                              </span>
+                              <span>
+                                Last sign-in: {new Date(entry.lastActivityIso).toLocaleString()}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Desktop Detailed Customer Table */}
+                    <div className="hidden xl:block overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-white/[0.08] text-zinc-400">
+                            <th className="pb-3 pr-4 font-medium">#</th>
+                            <th className="pb-3 pr-4 font-medium">Customer &amp; Method</th>
+                            <th className="pb-3 pr-4 font-medium">Gmail Address</th>
+                            <th className="pb-3 pr-4 font-medium">Phone Number</th>
+                            <th className="pb-3 pr-4 font-medium">Roblox Account</th>
+                            <th className="pb-3 pr-4 font-medium">Orders &amp; Spend</th>
+                            <th className="pb-3 font-medium">Joined &amp; Last Active</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/[0.06] text-zinc-200">
+                          {filteredUsers.map((entry, idx) => {
+                            const avatarSrc = entry.avatar ? sanitizeImageUrl(entry.avatar, '') : '';
+                            const initial = (entry.name || entry.email || 'U')[0]?.toUpperCase() || 'U';
+                            const holdInfo =
+                              entry.robloxVerified && entry.unlockAtMs > 0
+                                ? getSecurityHoldProgress(
+                                    entry.unlockAtMs - 15 * 24 * 60 * 60 * 1000,
+                                    entry.unlockAtMs,
+                                    nowMs,
+                                    false
+                                  )
+                                : null;
+
+                            return (
+                              <tr key={entry.id || entry.email} className="hover:bg-white/[0.02] transition-colors">
+                                <td className="py-3.5 pr-4 align-top font-mono text-zinc-500 tabular-nums">
+                                  {idx + 1}
+                                </td>
+                                <td className="py-3.5 pr-4 align-top">
+                                  <div className="flex items-center gap-2.5">
+                                    {avatarSrc ? (
+                                      <img
+                                        src={avatarSrc}
+                                        alt={entry.name}
+                                        className="h-9 w-9 rounded-full object-cover border border-[#C9A7BF]/35 shrink-0"
+                                      />
+                                    ) : (
+                                      <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#241B29] border border-[#C9A7BF]/30 text-xs font-semibold text-[#E6C7DC] shrink-0">
+                                        {initial}
+                                      </div>
+                                    )}
+                                    <div className="min-w-0">
+                                      <div className="font-semibold text-zinc-100 truncate max-w-[190px]">
+                                        {entry.name}
+                                      </div>
+                                      <div className="text-[11px] text-zinc-400">
+                                        {entry.authMethod === 'google'
+                                          ? 'Google Sign-In'
+                                          : 'Gmail & Password'}
+                                      </div>
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="py-3.5 pr-4 align-top">
+                                  <div className="flex items-center gap-2">
+                                    <span className="font-medium text-zinc-200">{entry.email}</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        navigator.clipboard.writeText(entry.email).catch(() => {});
+                                        setCopiedUserEmail(entry.email);
+                                        setTimeout(() => setCopiedUserEmail(null), 2000);
+                                      }}
+                                      title="Copy customer Gmail"
+                                      aria-label={`Copy ${entry.email}`}
+                                      className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-white/[0.05] border border-white/10 text-zinc-400 hover:text-white hover:bg-white/10 transition-colors"
+                                    >
+                                      {copiedUserEmail === entry.email ? (
+                                        <Check className="w-3 h-3 text-emerald-400" aria-hidden="true" />
+                                      ) : (
+                                        <Copy className="w-3 h-3" aria-hidden="true" />
+                                      )}
+                                    </button>
+                                  </div>
+                                </td>
+                                <td className="py-3.5 pr-4 align-top">
+                                  {entry.displayPhone ? (
+                                    <div>
+                                      <div className="font-mono font-semibold text-emerald-300 tabular-nums">
+                                        {entry.displayPhone}
+                                      </div>
+                                      {entry.phoneFromOrderOnly && (
+                                        <div className="text-[10px] text-zinc-500">
+                                          From checkout order
+                                        </div>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <span className="text-zinc-500">Not added yet</span>
+                                  )}
+                                </td>
+                                <td className="py-3.5 pr-4 align-top">
+                                  {entry.robloxUsername ? (
+                                    <div className="space-y-0.5">
+                                      <div className="font-medium text-zinc-100">
+                                        {entry.robloxUsername}
+                                      </div>
+                                      <div className="text-[11px]">
+                                        {entry.robloxVerified ? (
+                                          <span className="text-emerald-400 font-medium">
+                                            {holdInfo
+                                              ? holdInfo.isComplete
+                                                ? 'Verified · Hold Ready'
+                                                : `Verified · ${holdInfo.percent}% Hold`
+                                              : 'Group Verified'}
+                                          </span>
+                                        ) : (
+                                          <span className="text-amber-300">Not verified</span>
+                                        )}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <span className="text-zinc-500">Not linked</span>
+                                  )}
+                                </td>
+                                <td className="py-3.5 pr-4 align-top font-mono tabular-nums">
+                                  <div className="font-semibold text-zinc-100">
+                                    {entry.orderCount} {entry.orderCount === 1 ? 'order' : 'orders'}
+                                  </div>
+                                  <div className="text-[11px] text-zinc-400">
+                                    ৳{entry.totalSpentBdt.toLocaleString()} paid
+                                    {entry.totalRobuxOrdered > 0
+                                      ? ` · ${entry.totalRobuxOrdered.toLocaleString()} R$`
+                                      : ''}
+                                  </div>
+                                </td>
+                                <td className="py-3.5 align-top text-[11px] text-zinc-400">
+                                  <div>
+                                    Joined: {new Date(entry.createdAt).toLocaleDateString()}
+                                  </div>
+                                  <div className="text-zinc-500 mt-0.5">
+                                    Active: {new Date(entry.lastActivityIso).toLocaleString()}
                                   </div>
                                 </td>
                               </tr>

@@ -22,6 +22,7 @@ import {
   RobuxPackage,
   VerificationTimerState,
   formatCountdown,
+  isRobuxCategory,
   sanitizeGroupUrl,
 } from '../data/packages';
 import { RestockCountdownCard } from './RestockCountdownCard';
@@ -63,7 +64,7 @@ interface VerificationModalProps {
   onClearPaymentError?: () => void;
   onSelectPayment: (id: string) => void;
   onShowOutOfStock?: () => void;
-  onSubmitOrder: (transactionId: string, senderPhone?: string) => void | Promise<void>;
+  onSubmitOrder: (transactionId: string, senderPhone?: string, deliveryAccount?: string) => void | Promise<void>;
 }
 
 export function VerificationModal({
@@ -99,6 +100,7 @@ export function VerificationModal({
 }: VerificationModalProps) {
   const [transactionIdInput, setTransactionIdInput] = useState('');
   const [senderPhoneInput, setSenderPhoneInput] = useState('');
+  const [deliveryAccountInput, setDeliveryAccountInput] = useState('');
   const [copiedPhone, setCopiedPhone] = useState(false);
   const [trxError, setTrxError] = useState<string | null>(null);
   const [showBkashPopup, setShowBkashPopup] = useState(false);
@@ -107,6 +109,7 @@ export function VerificationModal({
     if (orderReceipt) {
       setTransactionIdInput('');
       setSenderPhoneInput('');
+      setDeliveryAccountInput('');
       setTrxError(null);
     }
   }, [orderReceipt]);
@@ -128,10 +131,15 @@ export function VerificationModal({
     setTimeout(() => setCopiedPhone(false), 2500);
   };
 
+  const isRobuxPackage = isRobuxCategory(selectedPackage?.category);
   const time = formatCountdown(remainingSeconds);
-  const isPaymentUnlocked = (isSignedIn && isGroupVerified && remainingSeconds === 0) || isAdmin;
+  const isPaymentUnlocked = isRobuxPackage
+    ? (isSignedIn && isGroupVerified && remainingSeconds === 0) || isAdmin
+    : isSignedIn || isAdmin;
   const isOutOfStock = Boolean(
-    selectedPackage && (availableRobux <= 0 || availableRobux < selectedPackage.robux)
+    isRobuxPackage &&
+      selectedPackage &&
+      (availableRobux <= 0 || availableRobux < selectedPackage.robux)
   );
 
   return (
@@ -167,7 +175,7 @@ export function VerificationModal({
                     id="verification-modal-title"
                     className="font-display text-lg font-semibold text-zinc-100"
                   >
-                    Checkout &amp; Group Verification
+                    {isRobuxPackage ? 'Checkout & Group Verification' : 'Instant Game & Wallet Checkout'}
                   </h2>
                   <p className="text-xs text-zinc-400 font-mono tabular-nums">
                     {selectedPackage.title} · ৳{selectedPackage.priceBdt} BDT
@@ -186,7 +194,51 @@ export function VerificationModal({
 
             {/* Body */}
             <div className="p-6 space-y-6">
-              {isPaymentUnlocked && isGroupVerified ? (
+              {!isRobuxPackage ? (
+                <div className="rounded-xl bg-[#161422] border border-emerald-500/30 p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+                      <div>
+                        <div className="text-sm font-semibold text-emerald-300">
+                          Instant Checkout · No 15-Day Hold Required
+                        </div>
+                        <p className="text-xs text-zinc-300 mt-0.5 leading-relaxed">
+                          {selectedPackage.tierLabel} ({selectedPackage.deliveryNote}). Your digital key or Steam wallet code will be delivered directly after Nagad/Rocket payment verification.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {!isSignedIn ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onRequireSignIn();
+                      }}
+                      className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-full bg-[#764AF1] px-5 py-2 text-xs font-semibold text-white hover:bg-[#855DF7] transition-colors"
+                    >
+                      <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Sign In to Purchase</span>
+                    </button>
+                  ) : (
+                    <div>
+                      <label htmlFor="modal-delivery-account" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                        Delivery Email or Steam / Microsoft Username <span className="text-zinc-500">(Optional)</span>
+                      </label>
+                      <input
+                        id="modal-delivery-account"
+                        type="text"
+                        value={deliveryAccountInput}
+                        onChange={(e) => setDeliveryAccountInput(e.target.value)}
+                        placeholder="Leave blank to deliver to your signed-in Gmail"
+                        className="w-full min-h-[42px] rounded-lg bg-[#0A090F] border border-white/15 px-3.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#764AF1]"
+                      />
+                    </div>
+                  )}
+                </div>
+              ) : isPaymentUnlocked && isGroupVerified ? (
                 <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="flex items-start gap-3">
                     <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
@@ -480,7 +532,7 @@ export function VerificationModal({
                       ) : (
                         <>
                           <Lock className="w-3.5 h-3.5 shrink-0 text-violet-300" aria-hidden="true" />
-                          <span>{PAYMENT_LOCKED_MESSAGE}</span>
+                          <span>{isRobuxPackage ? PAYMENT_LOCKED_MESSAGE : 'Sign in to unlock payment methods.'}</span>
                         </>
                       )}
                     </p>
@@ -498,7 +550,9 @@ export function VerificationModal({
                       ? `Out of Stock (${availableRobux.toLocaleString()} Robux)`
                       : isPaymentUnlocked
                       ? 'Unlocked'
-                      : 'Unavailable - 15 days pending'}
+                      : isRobuxPackage
+                      ? 'Unavailable - 15 days pending'
+                      : 'Sign In Required'}
                   </span>
                 </div>
 
@@ -575,7 +629,7 @@ export function VerificationModal({
                           ) : !isPaymentUnlocked ? (
                             <span className="inline-flex items-center gap-1 text-zinc-400">
                               <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />
-                              Unavailable - 15 days pending
+                              {isRobuxPackage ? 'Unavailable - 15 days pending' : 'Sign In Required'}
                             </span>
                           ) : isOutOfStock ? (
                             <span className="inline-flex items-center gap-1 text-red-400 font-semibold">
@@ -697,7 +751,11 @@ export function VerificationModal({
                           }
                           setTrxError(null);
                           onClearPaymentError?.();
-                          void onSubmitOrder(cleanTrx, cleanSender || undefined);
+                          void onSubmitOrder(
+                            cleanTrx,
+                            cleanSender || undefined,
+                            !isRobuxPackage ? deliveryAccountInput.trim() || undefined : undefined
+                          );
                         }}
                         className={`inline-flex min-h-[42px] items-center justify-center gap-2 rounded-full px-5 py-2 text-sm font-semibold transition-colors ${
                           isOutOfStock
@@ -774,7 +832,9 @@ export function VerificationModal({
                       {orderReceipt.flagged
                         ? orderReceipt.flagMessage || 'Payment amount or sender details differed from the invoice and was flagged for Admin verification.'
                         : orderReceipt.verified
-                        ? 'Your payment to 01764088123 has been verified! Please wait for 15 hours. After that time your Robux will be successfully transferred to your account.'
+                        ? isRobuxPackage
+                          ? 'Your payment to 01764088123 has been verified! Please wait for 15 hours. After that time your Robux will be successfully transferred to your account.'
+                          : 'Your payment to 01764088123 has been verified! Your game / Steam code will be delivered to your account shortly.'
                         : 'Order submitted as Pending! Payment cannot be approved until our server receives SMS confirmation or Admin verifies it on 01764088123.'}
                     </p>
                   </div>

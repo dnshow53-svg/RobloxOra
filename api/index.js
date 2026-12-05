@@ -44,63 +44,114 @@ import robloxVerifyHandler from './roblox/verify.js';
 
 const STORE_FILE = path.join('/tmp', 'robuxora-store.json');
 
+const LEGACY_REMOVED_PACKAGE_IDS = new Set([
+  'pkg-gift-10',
+  'pkg-gift-25',
+  'pkg-bf-boss',
+  'pkg-bf-mastery',
+  'pkg-bf-money',
+]);
+
+const LEGACY_REMOVED_CATEGORIES = new Set([
+  'bloxfruits',
+  'mm2',
+  'bloxfruit physical fruit',
+  'rivals',
+  "gift card's",
+]);
+
+function isRobuxPkgCategory(category) {
+  const clean = typeof category === 'string' ? category.trim().toLowerCase() : '';
+  return !clean || clean === 'robux';
+}
+
+function isLegacyRemovedPkg(pkg) {
+  const id = typeof pkg?.id === 'string' ? pkg.id.trim().toLowerCase() : '';
+  if (id && LEGACY_REMOVED_PACKAGE_IDS.has(id)) return true;
+  const cat = typeof pkg?.category === 'string' ? pkg.category.trim().toLowerCase() : '';
+  if (cat && LEGACY_REMOVED_CATEGORIES.has(cat)) return true;
+  return false;
+}
+
 const DEFAULT_STORE = {
-  schemaVersion: 2,
+  schemaVersion: 3,
   packages: [
     {
-      id: 'pkg-gift-10',
-      robux: 800,
-      title: '10$ Gift Card',
-      tierLabel: 'Gift Card',
-      priceBdt: 1450,
-      originalPriceBdt: 1600,
-      deliveryNote: 'Instant Code',
-      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
-      category: "Gift Card's",
+      id: 'pkg-mc-java',
+      robux: 1,
+      title: 'Minecraft Java Edition (For Windows)',
+      tierLabel: 'PC Windows Edition',
+      priceBdt: 2450,
+      originalPriceBdt: 2900,
+      deliveryNote: 'Windows Digital Key',
+      image: '/src/assets/images/minecraft_java_pc_1796462929109.jpg',
+      category: 'All Games',
     },
     {
-      id: 'pkg-gift-25',
-      robux: 2000,
-      title: '25$ Gift Card',
-      tierLabel: 'Gift Card',
-      priceBdt: 3520,
-      originalPriceBdt: 3800,
-      deliveryNote: 'Instant Code',
-      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
-      category: "Gift Card's",
+      id: 'pkg-mc-bedrock',
+      robux: 1,
+      title: 'Minecraft Bedrock Edition (For Mobile)',
+      tierLabel: 'Mobile Edition',
+      priceBdt: 950,
+      originalPriceBdt: 1200,
+      deliveryNote: 'Android / iOS Edition',
+      image: '/src/assets/images/minecraft_bedrock_mobile_1796462929136.jpg',
+      category: 'All Games',
     },
     {
-      id: 'pkg-bf-boss',
-      robux: 350,
-      title: '2x Boss Drop',
-      tierLabel: 'Game Pass',
-      priceBdt: 300,
-      originalPriceBdt: 350,
-      deliveryNote: 'BloxFruits Gift',
-      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
-      category: 'BloxFruits',
+      id: 'pkg-re9-requiem',
+      robux: 1,
+      title: 'Resident Evil 9 Requiem (For Windows)',
+      tierLabel: 'PC Windows Edition',
+      priceBdt: 5400,
+      originalPriceBdt: 6200,
+      deliveryNote: 'Steam / PC Key',
+      image: '/src/assets/images/re_requiem_pc_1796462930339.jpg',
+      category: 'All Games',
     },
     {
-      id: 'pkg-bf-mastery',
-      robux: 450,
-      title: '2x Mastery',
-      tierLabel: 'Game Pass',
-      priceBdt: 380,
-      originalPriceBdt: 450,
-      deliveryNote: 'BloxFruits Gift',
-      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
-      category: 'BloxFruits',
+      id: 'pkg-steam-10',
+      robux: 1,
+      title: 'Steam $10 Dollar',
+      tierLabel: 'Steam Wallet',
+      priceBdt: 1350,
+      originalPriceBdt: 1500,
+      deliveryNote: 'Instant $10 USD Code',
+      image: '/src/assets/images/steam_wallet_card_1796462930722.jpg',
+      category: 'All Games',
     },
     {
-      id: 'pkg-bf-money',
-      robux: 450,
-      title: '2x Money',
-      tierLabel: 'Game Pass',
-      priceBdt: 380,
-      originalPriceBdt: 450,
-      deliveryNote: 'BloxFruits Gift',
-      image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
-      category: 'BloxFruits',
+      id: 'pkg-steam-20',
+      robux: 1,
+      title: 'Steam $20 Dollar',
+      tierLabel: 'Steam Wallet',
+      priceBdt: 2650,
+      originalPriceBdt: 2900,
+      deliveryNote: 'Instant $20 USD Code',
+      image: '/src/assets/images/steam_wallet_card_1796462930722.jpg',
+      category: 'All Games',
+    },
+    {
+      id: 'pkg-steam-100',
+      robux: 1,
+      title: 'Steam $100 Dollar',
+      tierLabel: 'Steam Wallet',
+      priceBdt: 12900,
+      originalPriceBdt: 13800,
+      deliveryNote: 'Instant $100 USD Code',
+      image: '/src/assets/images/steam_wallet_card_1796462930722.jpg',
+      category: 'All Games',
+    },
+    {
+      id: 'pkg-gtav-enhanced',
+      robux: 1,
+      title: 'GTA V Enhanced (For Windows)',
+      tierLabel: 'PC Windows Edition',
+      priceBdt: 2200,
+      originalPriceBdt: 2800,
+      deliveryNote: 'PC Digital Edition',
+      image: '/src/assets/images/gta_enhanced_pc_1796462930286.jpg',
+      category: 'All Games',
     },
     {
       id: 'pkg-400',
@@ -248,34 +299,54 @@ function normalizeStoreObject(parsed) {
   const deletedPackageIds = Array.isArray(parsed.deletedPackageIds)
     ? parsed.deletedPackageIds.filter((id) => typeof id === 'string')
     : [];
+  const rawSchemaVersion = typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1;
+  let normalizedPackages =
+    Array.isArray(parsed.packages) && parsed.packages.length > 0
+      ? parsed.packages.map((p) => ({
+          ...p,
+          priceBdt: Number(p.priceBdt) || 590,
+          updatedAtMs:
+            typeof p.updatedAtMs === 'number' && Number.isFinite(p.updatedAtMs)
+              ? p.updatedAtMs
+              : 0,
+          image:
+            typeof p.image === 'string' && p.image.trim()
+              ? p.image.trim()
+              : '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+          ...(typeof p.category === 'string' && p.category.trim()
+            ? { category: p.category.trim().slice(0, 48) }
+            : {}),
+          ...(typeof p.originalPriceBdt === 'number' && p.originalPriceBdt > 0
+            ? { originalPriceBdt: Number(p.originalPriceBdt) }
+            : {}),
+        }))
+      : structuredClone(DEFAULT_STORE.packages);
+
+  let nextPackagesUpdatedAtMs =
+    typeof parsed.packagesUpdatedAtMs === 'number' && Number.isFinite(parsed.packagesUpdatedAtMs)
+      ? parsed.packagesUpdatedAtMs
+      : 0;
+
+  if (rawSchemaVersion < 3) {
+    const deletedSet = new Set(deletedPackageIds);
+    normalizedPackages = normalizedPackages.filter((p) => !isLegacyRemovedPkg(p));
+    const existingIds = new Set(normalizedPackages.map((p) => p.id));
+    for (const def of DEFAULT_STORE.packages) {
+      if (!existingIds.has(def.id) && !deletedSet.has(def.id)) {
+        normalizedPackages.push(structuredClone(def));
+        existingIds.add(def.id);
+      }
+    }
+    if (nextPackagesUpdatedAtMs === 0) {
+      nextPackagesUpdatedAtMs = Date.now();
+    }
+  }
+
   const normalized = {
-    schemaVersion: typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1,
-    packages:
-      Array.isArray(parsed.packages) && parsed.packages.length > 0
-        ? parsed.packages.map((p) => ({
-            ...p,
-            priceBdt: Number(p.priceBdt) || 590,
-            updatedAtMs:
-              typeof p.updatedAtMs === 'number' && Number.isFinite(p.updatedAtMs)
-                ? p.updatedAtMs
-                : 0,
-            image:
-              typeof p.image === 'string' && p.image.trim()
-                ? p.image.trim()
-                : '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
-            ...(typeof p.category === 'string' && p.category.trim()
-              ? { category: p.category.trim().slice(0, 48) }
-              : {}),
-            ...(typeof p.originalPriceBdt === 'number' && p.originalPriceBdt > 0
-              ? { originalPriceBdt: Number(p.originalPriceBdt) }
-              : {}),
-          }))
-        : structuredClone(DEFAULT_STORE.packages),
+    schemaVersion: Math.max(3, rawSchemaVersion),
+    packages: normalizedPackages,
     deletedPackageIds,
-    packagesUpdatedAtMs:
-      typeof parsed.packagesUpdatedAtMs === 'number' && Number.isFinite(parsed.packagesUpdatedAtMs)
-        ? parsed.packagesUpdatedAtMs
-        : 0,
+    packagesUpdatedAtMs: nextPackagesUpdatedAtMs,
     deletedOrderIds,
     orders: Array.isArray(parsed.orders)
       ? parsed.orders
@@ -356,7 +427,7 @@ function ensureStoreFile() {
     const raw = fs.readFileSync(STORE_FILE, 'utf8');
     const parsed = JSON.parse(raw);
     const migrated = normalizeStoreObject(parsed);
-    if ((parsed.schemaVersion || 1) < 2) {
+    if ((parsed.schemaVersion || 1) < 3) {
       writeStoreFile(migrated);
     }
     return migrated;
@@ -757,7 +828,8 @@ export default async function handler(req, res) {
         const authoritativePriceBdt = pkg ? pkg.priceBdt : Number(body.priceBdt) || 0;
         const liveAvailable = store.groupSettings.availableRobux ?? 25400;
 
-        if (!isAdminAction && effectiveStatus !== 'Waiting' && (liveAvailable <= 0 || authoritativeRobux > liveAvailable)) {
+        const isRobuxPkg = pkg ? isRobuxPkgCategory(pkg.category) : authoritativeRobux > 1;
+        if (!isAdminAction && isRobuxPkg && effectiveStatus !== 'Waiting' && (liveAvailable <= 0 || authoritativeRobux > liveAvailable)) {
           res.status(409).json({
             error:
               liveAvailable <= 0
@@ -1548,20 +1620,24 @@ export default async function handler(req, res) {
               title: snapTitle,
               tierLabel: 'Cloud Package',
               priceBdt: Math.round(snapPrice),
-              deliveryNote: 'Group Payout',
+              deliveryNote: 'Digital Delivery',
               image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+              ...(typeof snap?.category === 'string' && snap.category.trim()
+                ? { category: snap.category.trim().slice(0, 48) }
+                : {}),
             };
             store.packages = [...(store.packages || []), pkg];
           }
         }
         if (!pkg) {
-          res.status(400).json({ error: 'Selected Robux package does not exist.' });
+          res.status(400).json({ error: 'Selected package does not exist.' });
           return;
         }
         const liveAvailable = store.groupSettings.availableRobux ?? 25400;
+        const isRobuxPkg = isRobuxPkgCategory(pkg.category);
         const skipStaleEphemeralStockCheck =
           persistenceMode === 'ephemeral-tmp' && (Number(store.groupSettings.updatedAtMs) || 0) === 0;
-        if (!adminAuthed && !skipStaleEphemeralStockCheck && (liveAvailable <= 0 || pkg.robux > liveAvailable)) {
+        if (!adminAuthed && isRobuxPkg && !skipStaleEphemeralStockCheck && (liveAvailable <= 0 || pkg.robux > liveAvailable)) {
           res.status(409).json({
             error:
               liveAvailable <= 0
@@ -1762,14 +1838,21 @@ export default async function handler(req, res) {
         });
         return;
       }
-      if (!String(found.password || '').startsWith('scrypt$')) {
-        const upgraded = { ...found, password: hashCustomerPassword(password) };
-        store.users = store.users.map((u) => (u.id === found.id ? upgraded : u));
-        await writeStoreAsync(store);
-      }
+      const nowIso = new Date().toISOString();
+      const upgradedUser = {
+        ...found,
+        ...(!String(found.password || '').startsWith('scrypt$')
+          ? { password: hashCustomerPassword(password) }
+          : {}),
+        authMethod: found.authMethod || 'email',
+        lastSignedInAt: nowIso,
+        updatedAtMs: Math.max(found.updatedAtMs || 0, Date.now()),
+      };
+      store.users = store.users.map((u) => (u.id === found.id ? upgradedUser : u));
+      await writeStoreAsync(store);
       resetRateLimit(rateBucket);
-      const token = createCustomerToken(found);
-      res.status(200).json({ ok: true, user: sanitizeUserForClient(found), token });
+      const token = createCustomerToken(upgradedUser);
+      res.status(200).json({ ok: true, user: sanitizeUserForClient(upgradedUser), token });
       return;
     }
 
@@ -1818,6 +1901,7 @@ export default async function handler(req, res) {
       const googleName = String(payload.name || cleanEmail.split('@')[0] || 'Customer')
         .trim()
         .slice(0, 120);
+      const nowIso = new Date().toISOString();
       if (!targetUser) {
         targetUser = {
           id: `usr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
@@ -1826,17 +1910,21 @@ export default async function handler(req, res) {
           phone: '',
           password: hashCustomerPassword(crypto.randomBytes(24).toString('hex')),
           avatar: googleAvatar,
+          authMethod: 'google',
+          lastSignedInAt: nowIso,
           welcomeEmailSent: true,
           updatedAtMs: Date.now(),
-          createdAt: new Date().toISOString(),
+          createdAt: nowIso,
         };
         markWelcomeEmailSent(store, cleanEmail);
         store.users = [...store.users, targetUser];
         await writeStoreAsync(store);
-      } else if ((!targetUser.avatar && googleAvatar) || !targetUser.welcomeEmailSent) {
+      } else {
         targetUser = {
           ...targetUser,
           ...(googleAvatar && !targetUser.avatar ? { avatar: googleAvatar } : {}),
+          authMethod: 'google',
+          lastSignedInAt: nowIso,
           welcomeEmailSent: true,
           updatedAtMs: Math.max(targetUser.updatedAtMs || 0, Date.now()),
         };
@@ -1906,6 +1994,7 @@ export default async function handler(req, res) {
           ? body.updatedAtMs
           : Date.now();
       const shouldSendWelcome = !hasWelcomeEmailBeenSent(store, cleanEmail);
+      const createdAtIso = String(body.createdAt || new Date().toISOString());
       const created = {
         id: String(body.id || `usr-${Date.now()}`).slice(0, 128),
         name: cleanName,
@@ -1913,11 +2002,13 @@ export default async function handler(req, res) {
         phone: cleanPhone,
         password: hashCustomerPassword(password),
         avatar: cleanAvatar,
+        authMethod: 'email',
+        lastSignedInAt: createdAtIso,
         welcomeEmailSent: true,
         verificationTimer: cleanTimer,
         verifiedRobloxTimers: cleanTimersMap,
         updatedAtMs: incomingTs,
-        createdAt: String(body.createdAt || new Date().toISOString()),
+        createdAt: createdAtIso,
       };
       markWelcomeEmailSent(store, cleanEmail);
       store.users = [...store.users, created];

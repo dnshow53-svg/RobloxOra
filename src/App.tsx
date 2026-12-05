@@ -23,6 +23,7 @@ import {
   DEFAULT_ROBUX_PACKAGES,
   FIFTEEN_DAYS_SECONDS,
   GroupSettings,
+  MARKETPLACE_CATEGORIES,
   NOT_JOINED_ERROR,
   OrderRecord,
   OrderStatus,
@@ -36,6 +37,8 @@ import {
   VerifiedPaymentRecord,
   calculateUserTotalSpend,
   getUserLoyaltyTier,
+  isLegacyRemovedPackage,
+  isRobuxCategory,
   normalizeOrderStatus,
   sanitizeImageUrl,
 } from './data/packages';
@@ -81,6 +84,7 @@ import {
   fetchStoreOrdersFromServer,
   fetchStorePackagesFromServer,
   fetchStoreSettingsFromServer,
+  fetchStoreUsersFromServer,
   isFirebaseAdminConnected,
   removePublicFeedItem,
   removeStoreOrder,
@@ -95,10 +99,12 @@ import {
   subscribeStoreOrders,
   subscribeStorePackages,
   subscribeStoreSettings,
+  subscribeStoreUsers,
   upsertPaymentSecurityLog,
   upsertPublicFeedItem,
   upsertStoreOrder,
   upsertStorePackage,
+  upsertStoreUser,
 } from './firebase';
 import { verifyRobloxMembership } from './utils/robloxApi';
 import { BrandShardLogo, ResilientImage, RobuxMark } from './components/RobuxIcon';
@@ -167,6 +173,56 @@ function pickFresherOrder(existingOrder: OrderRecord, candidateOrder: OrderRecor
   return candidateTs > existingTs ? candidateOrder : existingOrder;
 }
 
+function mergeRegisteredUserRecords(
+  a: RegisteredUser,
+  b: RegisteredUser
+): RegisteredUser {
+  const tsA = Math.max(
+    a.updatedAtMs || 0,
+    new Date(a.lastSignedInAt || a.createdAt || 0).getTime() || 0
+  );
+  const tsB = Math.max(
+    b.updatedAtMs || 0,
+    new Date(b.lastSignedInAt || b.createdAt || 0).getTime() || 0
+  );
+  const primary = tsB >= tsA ? b : a;
+  const secondary = primary === b ? a : b;
+  const mergedTimersMap =
+    a.verifiedRobloxTimers || b.verifiedRobloxTimers
+      ? {
+          ...(secondary.verifiedRobloxTimers || {}),
+          ...(primary.verifiedRobloxTimers || {}),
+        }
+      : undefined;
+  const createdTimeA = new Date(a.createdAt || 0).getTime() || Date.now();
+  const createdTimeB = new Date(b.createdAt || 0).getTime() || Date.now();
+  const earliestCreatedAt =
+    createdTimeA <= createdTimeB ? a.createdAt || b.createdAt : b.createdAt || a.createdAt;
+  const lastA = new Date(a.lastSignedInAt || a.createdAt || 0).getTime() || 0;
+  const lastB = new Date(b.lastSignedInAt || b.createdAt || 0).getTime() || 0;
+  const latestSignedInAt =
+    lastB >= lastA
+      ? b.lastSignedInAt || b.createdAt || a.lastSignedInAt || a.createdAt
+      : a.lastSignedInAt || a.createdAt || b.lastSignedInAt || b.createdAt;
+
+  return {
+    ...secondary,
+    ...primary,
+    id: primary.id || secondary.id,
+    name: primary.name || secondary.name,
+    email: (primary.email || secondary.email).trim().toLowerCase(),
+    phone: primary.phone || secondary.phone || '',
+    password: '',
+    avatar: primary.avatar || secondary.avatar || '',
+    authMethod: primary.authMethod || secondary.authMethod || (primary.phone || secondary.phone ? 'email' : 'google'),
+    verificationTimer: primary.verificationTimer || secondary.verificationTimer,
+    ...(mergedTimersMap ? { verifiedRobloxTimers: mergedTimersMap } : {}),
+    updatedAtMs: Math.max(tsA, tsB),
+    createdAt: earliestCreatedAt || new Date().toISOString(),
+    lastSignedInAt: latestSignedInAt || earliestCreatedAt || new Date().toISOString(),
+  };
+}
+
 const FAQ_ITEMS = [
   {
     q: 'How does automatic Roblox group verification work?',
@@ -217,9 +273,15 @@ export default function App() {
     loadGroupSettings()
   );
 
-  const [selectedPackageId, setSelectedPackageId] = useState<string>(
-    () => loadPackages()[1]?.id || loadPackages()[0]?.id || ''
-  );
+  const [selectedPackageId, setSelectedPackageId] = useState<string>(() => {
+    const initial = loadPackages();
+    return (
+      initial.find((p) => p.id === 'pkg-800')?.id ||
+      initial.find((p) => isRobuxCategory(p.category))?.id ||
+      initial[0]?.id ||
+      ''
+    );
+  });
   const [timerState, setTimerState] = useState<VerificationTimerState>(() => {
     const s = loadSession();
     if (!s) return EMPTY_TIMER_STATE;
@@ -426,11 +488,18 @@ export default function App() {
   const isSignedIn = Boolean(session);
   const isCloudConnected = isFirebaseAdminConnected(firebaseUser, verifiedCloudAdminEmail);
 
+  const robuxPackages = useMemo(() => {
+    return packages.filter((p) => !isLegacyRemovedPackage(p) && isRobuxCategory(p.category));
+  }, [packages]);
+
   const selectedPackage = useMemo(() => {
     return (
-      packages.find((p) => p.id === selectedPackageId) || packages[0] || null
+      packages.find((p) => p.id === selectedPackageId) ||
+      robuxPackages[0] ||
+      packages[0] ||
+      null
     );
-  }, [packages, selectedPackageId]);
+  }, [packages, robuxPackages, selectedPackageId]);
 
   const userOrders = useMemo(() => {
     const targetEmail = currentUser?.email || (session?.role === 'user' ? session.email : '');
@@ -601,6 +670,18 @@ export default function App() {
         .finally(() => {
           inFlightUserIdsRef.current.delete(updatedUser.id);
         });
+
+      const canWriteCloudUser =
+        isCloudConnectedRef.current ||
+        Boolean(
+          firebaseUserRef.current?.emailVerified &&
+            firebaseUserRef.current.email?.toLowerCase() === updatedUser.email.toLowerCase()
+        );
+      if (canWriteCloudUser) {
+        void upsertStoreUser(updatedUser, {
+          isAdminMode: isCloudConnectedRef.current,
+        }).catch(() => {});
+      }
     },
     []
   );
@@ -1222,6 +1303,8 @@ export default function App() {
               ...su,
               ...lu,
               id: su.id,
+              phone: lu.phone || su.phone || '',
+              authMethod: lu.authMethod || su.authMethod,
               verifiedRobloxTimers: mergedTimersMap,
               updatedAtMs: Math.max(localTs, serverTs),
             };
@@ -1264,6 +1347,8 @@ export default function App() {
               ...(existingMerged || llu),
               ...llu,
               id: existingMerged?.id || llu.id,
+              phone: llu.phone || existingMerged?.phone || '',
+              authMethod: llu.authMethod || existingMerged?.authMethod,
             });
           }
         }
@@ -1272,6 +1357,12 @@ export default function App() {
       const syncedUsers = Array.from(userByEmail.values());
       setUsers(syncedUsers);
       saveUsers(syncedUsers);
+
+      if (isAuthedAdmin && isCloudConnectedRef.current && serverUsers.length > 0) {
+        for (const su of serverUsers) {
+          void upsertStoreUser(su, { isAdminMode: true }).catch(() => {});
+        }
+      }
 
       const deletedOrderIds = loadDeletedOrderIds();
       const rawServerOrders = Array.isArray(serverData.orders)
@@ -1579,10 +1670,10 @@ export default function App() {
         ? serverData.packages
         : [];
 
-      // If any package was explicitly deleted locally by Admin, propagate deletion to server
+      // If any package was explicitly deleted locally or belongs to legacy removed categories, propagate deletion to server
       if (sessionRef.current?.role === 'admin' && adminTokenRef.current) {
         for (const sp of serverPackagesRaw) {
-          if (deletedPkgIds.has(sp.id)) {
+          if (deletedPkgIds.has(sp.id) || isLegacyRemovedPackage(sp)) {
             await fetch(`/api/packages/${encodeURIComponent(sp.id)}`, {
               method: 'DELETE',
               headers: getAdminAuthHeaders(false),
@@ -1594,23 +1685,28 @@ export default function App() {
       const serverPackages = serverPackagesRaw.filter(
         (sp) =>
           !deletedPkgIds.has(sp.id) &&
-          !inFlightDeletedPackageIdsRef.current.has(sp.id)
+          !inFlightDeletedPackageIdsRef.current.has(sp.id) &&
+          !isLegacyRemovedPackage(sp)
       );
       const serverPkgMap = new Map<string, RobuxPackage>();
       for (const sp of serverPackages) {
         serverPkgMap.set(sp.id, sp);
       }
 
-      // Push genuinely dirty/edited or custom local packages that are newer or missing on server (Admin only)
+      // Push genuinely dirty/edited or new catalog packages that are missing on server (Admin only)
       const packagesToPush =
         sessionRef.current?.role === 'admin' && adminTokenRef.current
           ? localPackages.filter((lp) => {
-              if (deletedPkgIds.has(lp.id) || inFlightDeletedPackageIdsRef.current.has(lp.id)) {
+              if (
+                deletedPkgIds.has(lp.id) ||
+                inFlightDeletedPackageIdsRef.current.has(lp.id) ||
+                isLegacyRemovedPackage(lp)
+              ) {
                 return false;
               }
               const onServer = serverPkgMap.get(lp.id);
               if (dirtyPkgIds.has(lp.id)) return true;
-              if (!onServer) return !defaultIds.has(lp.id);
+              if (!onServer) return !defaultIds.has(lp.id) || !isRobuxCategory(lp.category);
               return (lp.updatedAtMs ?? 0) > (onServer.updatedAtMs ?? 0);
             })
           : [];
@@ -1642,10 +1738,21 @@ export default function App() {
         for (const sp of serverPackages) {
           mergedPkgMap.set(sp.id, sp);
         }
+        for (const def of DEFAULT_ROBUX_PACKAGES) {
+          if (
+            !isRobuxCategory(def.category) &&
+            !mergedPkgMap.has(def.id) &&
+            !deletedPkgIds.has(def.id) &&
+            !inFlightDeletedPackageIdsRef.current.has(def.id)
+          ) {
+            mergedPkgMap.set(def.id, def);
+          }
+        }
         for (const lp of localPackages) {
           if (
             !deletedPkgIds.has(lp.id) &&
             !inFlightDeletedPackageIdsRef.current.has(lp.id) &&
+            !isLegacyRemovedPackage(lp) &&
             (dirtyPkgIds.has(lp.id) || inFlightPackageIdsRef.current.has(lp.id))
           ) {
             mergedPkgMap.set(lp.id, lp);
@@ -1724,10 +1831,11 @@ export default function App() {
     if (!isCloudConnectedRef.current) return;
     setIsSyncingCloud(true);
     try {
-      const [cloudSettings, cloudPkgs, cloudOrders] = await Promise.all([
+      const [cloudSettings, cloudPkgs, cloudOrders, cloudUsers] = await Promise.all([
         fetchStoreSettingsFromServer().catch(() => null),
         fetchStorePackagesFromServer().catch(() => [] as RobuxPackage[]),
         fetchStoreOrdersFromServer().catch(() => [] as OrderRecord[]),
+        fetchStoreUsersFromServer().catch(() => [] as RegisteredUser[]),
       ]);
 
       // 1. Group Settings: push dirty/newer local settings first; otherwise adopt cloud settings
@@ -1757,13 +1865,20 @@ export default function App() {
 
       if (cloudPkgs.length > 0) {
         for (const cp of cloudPkgs) {
-          if (deletedPkgIds.has(cp.id) || inFlightDeletedPackageIdsRef.current.has(cp.id)) {
+          if (
+            deletedPkgIds.has(cp.id) ||
+            inFlightDeletedPackageIdsRef.current.has(cp.id) ||
+            isLegacyRemovedPackage(cp)
+          ) {
             await removeStorePackage(cp.id).catch(() => {});
           }
         }
 
         const activeCloudPkgs = cloudPkgs.filter(
-          (cp) => !deletedPkgIds.has(cp.id) && !inFlightDeletedPackageIdsRef.current.has(cp.id)
+          (cp) =>
+            !deletedPkgIds.has(cp.id) &&
+            !inFlightDeletedPackageIdsRef.current.has(cp.id) &&
+            !isLegacyRemovedPackage(cp)
         );
         cloudPackagesCountRef.current = activeCloudPkgs.length;
         cloudPackagesMaxTsRef.current = activeCloudPkgs.reduce(
@@ -1777,19 +1892,37 @@ export default function App() {
           markPackageIdPushed(cp.id);
         }
 
-        const packagesToPushToCloud = packagesRef.current.filter((lp) => {
-          if (deletedPkgIds.has(lp.id) || inFlightDeletedPackageIdsRef.current.has(lp.id)) {
-            return false;
-          }
-          const cp = mergedPkgMap.get(lp.id);
-          if (dirtyPkgIds.has(lp.id) || inFlightPackageIdsRef.current.has(lp.id)) {
-            return true;
-          }
-          if (!cp) {
-            return !defaultPkgIds.has(lp.id) && !pushedPkgIds.has(lp.id);
-          }
-          return (lp.updatedAtMs ?? 0) > (cp.updatedAtMs ?? 0);
-        });
+        // Ensure v3 All Games catalog items exist in Cloud unless explicitly deleted
+        const allGamesDefaultsToSeed = DEFAULT_ROBUX_PACKAGES.filter(
+          (def) =>
+            !isRobuxCategory(def.category) &&
+            !mergedPkgMap.has(def.id) &&
+            !deletedPkgIds.has(def.id) &&
+            !inFlightDeletedPackageIdsRef.current.has(def.id)
+        );
+
+        const packagesToPushToCloud = [
+          ...packagesRef.current.filter((lp) => {
+            if (
+              deletedPkgIds.has(lp.id) ||
+              inFlightDeletedPackageIdsRef.current.has(lp.id) ||
+              isLegacyRemovedPackage(lp)
+            ) {
+              return false;
+            }
+            const cp = mergedPkgMap.get(lp.id);
+            if (dirtyPkgIds.has(lp.id) || inFlightPackageIdsRef.current.has(lp.id)) {
+              return true;
+            }
+            if (!cp) {
+              return (!defaultPkgIds.has(lp.id) || !isRobuxCategory(lp.category)) && !pushedPkgIds.has(lp.id);
+            }
+            return (lp.updatedAtMs ?? 0) > (cp.updatedAtMs ?? 0);
+          }),
+          ...allGamesDefaultsToSeed.filter(
+            (def) => !packagesRef.current.some((lp) => lp.id === def.id)
+          ),
+        ];
 
         for (const up of packagesToPushToCloud) {
           mergedPkgMap.set(up.id, up);
@@ -1810,7 +1943,11 @@ export default function App() {
         }
       } else {
         for (const pkg of packagesRef.current) {
-          if (!deletedPkgIds.has(pkg.id) && !inFlightDeletedPackageIdsRef.current.has(pkg.id)) {
+          if (
+            !deletedPkgIds.has(pkg.id) &&
+            !inFlightDeletedPackageIdsRef.current.has(pkg.id) &&
+            !isLegacyRemovedPackage(pkg)
+          ) {
             try {
               await upsertStorePackage(pkg);
               markPackageIdPushed(pkg.id);
@@ -1893,6 +2030,42 @@ export default function App() {
       }
       for (const logItem of paymentSecurityLogsRef.current.slice(0, 60)) {
         await upsertPaymentSecurityLog(logItem).catch(() => {});
+      }
+
+      // 4. Customer Directory: merge Firestore /storeUsers with API/local users
+      const userByEmailMap = new Map<string, RegisteredUser>();
+      for (const cu of cloudUsers) {
+        const key = cu.email.trim().toLowerCase();
+        if (!key) continue;
+        userByEmailMap.set(key, cu);
+      }
+      const usersToPushToCloud: RegisteredUser[] = [];
+      for (const lu of usersRef.current) {
+        const key = lu.email.trim().toLowerCase();
+        if (!key) continue;
+        const existingCloud = userByEmailMap.get(key);
+        if (!existingCloud) {
+          userByEmailMap.set(key, { ...lu, password: '' });
+          usersToPushToCloud.push(lu);
+        } else {
+          const mergedUser = mergeRegisteredUserRecords(existingCloud, lu);
+          userByEmailMap.set(key, mergedUser);
+          if ((lu.updatedAtMs || 0) > (existingCloud.updatedAtMs || 0)) {
+            usersToPushToCloud.push(mergedUser);
+          }
+        }
+      }
+      const mergedCloudUsers = Array.from(userByEmailMap.values()).sort(
+        (a, b) =>
+          new Date(b.lastSignedInAt || b.createdAt).getTime() -
+          new Date(a.lastSignedInAt || a.createdAt).getTime()
+      );
+      if (mergedCloudUsers.length > 0) {
+        setUsers(mergedCloudUsers);
+        saveUsers(mergedCloudUsers);
+      }
+      for (const uPush of usersToPushToCloud) {
+        await upsertStoreUser(uPush, { isAdminMode: true }).catch(() => {});
       }
     } catch {
       // Handled via handleFirestoreError logs
@@ -1993,15 +2166,30 @@ export default function App() {
         const dirtyIds = loadDirtyPackageIds();
         const map = new Map<string, RobuxPackage>();
         for (const cp of cloudPackages) {
-          if (!inFlightDeletedPackageIdsRef.current.has(cp.id) && !deletedIds.has(cp.id)) {
+          if (
+            !inFlightDeletedPackageIdsRef.current.has(cp.id) &&
+            !deletedIds.has(cp.id) &&
+            !isLegacyRemovedPackage(cp)
+          ) {
             map.set(cp.id, cp);
             markPackageIdPushed(cp.id);
+          }
+        }
+        for (const def of DEFAULT_ROBUX_PACKAGES) {
+          if (
+            !isRobuxCategory(def.category) &&
+            !map.has(def.id) &&
+            !deletedIds.has(def.id) &&
+            !inFlightDeletedPackageIdsRef.current.has(def.id)
+          ) {
+            map.set(def.id, def);
           }
         }
         for (const lp of packagesRef.current) {
           if (
             !inFlightDeletedPackageIdsRef.current.has(lp.id) &&
             !deletedIds.has(lp.id) &&
+            !isLegacyRemovedPackage(lp) &&
             (inFlightPackageIdsRef.current.has(lp.id) || dirtyIds.has(lp.id))
           ) {
             map.set(lp.id, lp);
@@ -2120,9 +2308,37 @@ export default function App() {
       }
     );
 
+    const unsubUsers = subscribeStoreUsers(
+      (cloudUsers) => {
+        const byEmail = new Map<string, RegisteredUser>();
+        for (const cu of cloudUsers) {
+          const key = cu.email.trim().toLowerCase();
+          if (!key) continue;
+          byEmail.set(key, cu);
+        }
+        for (const lu of usersRef.current) {
+          const key = lu.email.trim().toLowerCase();
+          if (!key) continue;
+          const existing = byEmail.get(key);
+          byEmail.set(key, existing ? mergeRegisteredUserRecords(existing, lu) : { ...lu, password: '' });
+        }
+        const merged = Array.from(byEmail.values()).sort(
+          (a, b) =>
+            new Date(b.lastSignedInAt || b.createdAt).getTime() -
+            new Date(a.lastSignedInAt || a.createdAt).getTime()
+        );
+        setUsers(merged);
+        saveUsers(merged);
+      },
+      (err) => {
+        console.warn('Cloud customer directory subscription warning:', err.message);
+      }
+    );
+
     return () => {
       unsubOrders();
       unsubSecurityLogs();
+      unsubUsers();
     };
   }, [isAdmin, isCloudConnected, syncAllToFirestore]);
 
@@ -2134,6 +2350,16 @@ export default function App() {
       firebaseUser.email.toLowerCase() !== session.email.toLowerCase()
     ) {
       return;
+    }
+
+    const matchedProfile = usersRef.current.find(
+      (u) => u.email.toLowerCase() === session.email.trim().toLowerCase()
+    );
+    if (matchedProfile) {
+      void upsertStoreUser(matchedProfile, {
+        authMethod: matchedProfile.authMethod || 'google',
+        isAdminMode: isCloudConnectedRef.current,
+      }).catch(() => {});
     }
 
     const cleanEmail = session.email.trim().toLowerCase();
@@ -2376,6 +2602,16 @@ export default function App() {
     setSession(nextSession);
     saveSession(nextSession);
     setAuthNotice(null);
+    if (
+      isCloudConnectedRef.current ||
+      (firebaseUserRef.current?.emailVerified &&
+        firebaseUserRef.current.email?.toLowerCase() === cleanUser.email.toLowerCase())
+    ) {
+      void upsertStoreUser(cleanUser, {
+        authMethod: cleanUser.authMethod || 'google',
+        isAdminMode: isCloudConnectedRef.current,
+      }).catch(() => {});
+    }
     void syncFromServer();
     if (pendingCheckoutAfterAuth || openCheckoutAfter) {
       setPendingCheckoutAfterAuth(false);
@@ -2553,6 +2789,17 @@ export default function App() {
       }
       setSession(nextSession);
       saveSession(nextSession);
+
+      if (
+        isCloudConnectedRef.current ||
+        (firebaseUserRef.current?.emailVerified &&
+          firebaseUserRef.current.email?.toLowerCase() === savedUser.email.toLowerCase())
+      ) {
+        void upsertStoreUser(savedUser, {
+          authMethod: savedUser.authMethod,
+          isAdminMode: isCloudConnectedRef.current,
+        }).catch(() => {});
+      }
 
       const matchingUserOrders = orders.filter(
         (o) =>
@@ -3161,8 +3408,8 @@ export default function App() {
       return;
     }
 
-    // If customer is currently waiting on a 15-day hold, keep their Waiting order's package up-to-date
-    if (timerState.isGroupVerified && timerState.verifiedAtMs) {
+    // If customer is currently waiting on a 15-day hold, keep their Waiting order's Robux package up-to-date
+    if (isRobuxCategory(pkg.category) && timerState.isGroupVerified && timerState.verifiedAtMs) {
       const userEmail = currentUser ? currentUser.email : session.email;
       const waitingOrd = orders.find(
         (o) =>
@@ -3398,14 +3645,18 @@ export default function App() {
     setOrderReceipt(null);
   };
 
-  const handleCompleteOrder = async (transactionId: string, senderPhone?: string) => {
+  const handleCompleteOrder = async (
+    transactionId: string,
+    senderPhone?: string,
+    deliveryAccount?: string
+  ) => {
     if (!session) {
       requireSignInPrompt();
       return;
     }
 
     if (!selectedPackage) {
-      setPaymentError('Please select a Robux package first.');
+      setPaymentError('Please select a package first.');
       return;
     }
 
@@ -3414,41 +3665,45 @@ export default function App() {
       return;
     }
 
-    if (!isAdmin && (!timerState.isGroupVerified || remainingSeconds > 0)) {
+    const isRobuxItem = isRobuxCategory(selectedPackage.category);
+
+    if (isRobuxItem && !isAdmin && (!timerState.isGroupVerified || remainingSeconds > 0)) {
       setPaymentError('Please complete Roblox group verification and the 15-day countdown first.');
       return;
     }
 
-    // Hard check live Robux stock before submitting payment
+    // Hard check live Robux stock before submitting Robux payout payments
     let liveAvailable = groupSettings?.availableRobux ?? 25400;
-    try {
-      const stockRes = await fetch('/api/store', { cache: 'no-store' });
-      if (stockRes.ok) {
-        const latestStore = (await stockRes.json()) as { groupSettings?: GroupSettings };
-        if (
-          latestStore.groupSettings &&
-          typeof latestStore.groupSettings.availableRobux === 'number'
-        ) {
-          const serverTs = latestStore.groupSettings.updatedAtMs ?? 0;
-          if (serverTs >= latestGroupSettingsTsRef.current) {
-            latestGroupSettingsTsRef.current = serverTs;
-            liveAvailable = latestStore.groupSettings.availableRobux;
-            setGroupSettings(latestStore.groupSettings);
-            saveGroupSettings(latestStore.groupSettings);
+    if (isRobuxItem) {
+      try {
+        const stockRes = await fetch('/api/store', { cache: 'no-store' });
+        if (stockRes.ok) {
+          const latestStore = (await stockRes.json()) as { groupSettings?: GroupSettings };
+          if (
+            latestStore.groupSettings &&
+            typeof latestStore.groupSettings.availableRobux === 'number'
+          ) {
+            const serverTs = latestStore.groupSettings.updatedAtMs ?? 0;
+            if (serverTs >= latestGroupSettingsTsRef.current) {
+              latestGroupSettingsTsRef.current = serverTs;
+              liveAvailable = latestStore.groupSettings.availableRobux;
+              setGroupSettings(latestStore.groupSettings);
+              saveGroupSettings(latestStore.groupSettings);
+            }
           }
         }
+      } catch {
+        // handled below during atomic server submission
       }
-    } catch {
-      // handled below during atomic server submission
-    }
 
-    if (!isAdmin && (liveAvailable <= 0 || selectedPackage.robux > liveAvailable)) {
-      setOutOfStockAlert({
-        available: Math.max(0, liveAvailable),
-        needed: selectedPackage.robux,
-        packageTitle: selectedPackage.title,
-      });
-      return;
+      if (!isAdmin && (liveAvailable <= 0 || selectedPackage.robux > liveAvailable)) {
+        setOutOfStockAlert({
+          available: Math.max(0, liveAvailable),
+          needed: selectedPackage.robux,
+          packageTitle: selectedPackage.title,
+        });
+        return;
+      }
     }
 
     const cleanTrxId = transactionId.trim().toUpperCase();
@@ -3462,8 +3717,8 @@ export default function App() {
     setIsSubmittingOrder(true);
 
     try {
-      // Re-verify Roblox community membership automatically before completing payment
-      if (!isAdmin && timerState.robloxUserId !== null) {
+      // Re-verify Roblox community membership automatically before completing Robux payment
+      if (isRobuxItem && !isAdmin && timerState.robloxUserId !== null) {
         setIsVerifyingApi(true);
         const stillJoined = await verifyStillMemberInBackground(
           timerState,
@@ -3480,16 +3735,22 @@ export default function App() {
       const methodLabel = option ? option.name : 'Nagad';
       const userEmail = currentUser ? currentUser.email : session.email;
 
-      const existingWaiting = orders.find(
-        (o) =>
-          o.userEmail.toLowerCase() === userEmail.toLowerCase() &&
-          o.verifiedAtMs === timerState.verifiedAtMs &&
-          o.status === 'Waiting'
-      );
+      const existingWaiting = isRobuxItem
+        ? orders.find(
+            (o) =>
+              o.userEmail.toLowerCase() === userEmail.toLowerCase() &&
+              o.verifiedAtMs === timerState.verifiedAtMs &&
+              o.status === 'Waiting'
+          )
+        : undefined;
 
       const orderNumber = existingWaiting
         ? existingWaiting.orderNumber
         : `BM-${Math.floor(1000 + Math.random() * 9000)}`;
+
+      const targetDeliveryAccount = isRobuxItem
+        ? timerState.robloxUsername.trim() || (isAdmin ? 'Admin Test' : 'Verified Member')
+        : (deliveryAccount?.trim() || userEmail).slice(0, 40);
 
       // Fail-closed server-side payment verification & atomic unique-TrxID reservation
       const submitRes = await fetch('/api/payments/submit-order', {
@@ -3504,19 +3765,18 @@ export default function App() {
             packageTitle: selectedPackage.title,
             robuxAmount: selectedPackage.robux,
             priceBdt: selectedPackage.priceBdt,
+            category: selectedPackage.category || 'Robux',
           },
           expectedAmountBdt: selectedPackage.priceBdt,
           userEmail,
           userName: currentUser ? currentUser.name : 'Store Admin',
           userPhone: currentUser ? currentUser.phone : '',
-          robloxUsername:
-            timerState.robloxUsername.trim() ||
-            (isAdmin ? 'Admin Test' : 'Verified Member'),
-          robloxUserId: timerState.robloxUserId,
+          robloxUsername: targetDeliveryAccount,
+          robloxUserId: isRobuxItem ? timerState.robloxUserId : null,
           existingWaitingOrderId: existingWaiting?.id,
           orderNumber,
-          verifiedAtMs: timerState.verifiedAtMs || undefined,
-          unlockAtMs: timerState.unlockAtMs || undefined,
+          verifiedAtMs: isRobuxItem ? timerState.verifiedAtMs || undefined : undefined,
+          unlockAtMs: isRobuxItem ? timerState.unlockAtMs || undefined : undefined,
         }),
       });
 
@@ -3959,29 +4219,33 @@ export default function App() {
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-              {/* Left Sidebar: Games */}
+              {/* Left Sidebar: Categories */}
               <div className="lg:col-span-3 rounded-2xl bg-[#110E15] border border-white/[0.09] p-5 space-y-3">
-                <h3 className="font-display text-sm font-semibold text-white uppercase tracking-wider mb-2">Games</h3>
+                <h3 className="font-display text-sm font-semibold text-white uppercase tracking-wider mb-2">Categories</h3>
                 <div className="space-y-1">
-                  {['All Games', 'BloxFruits', 'MM2', 'BloxFruit Physical Fruit', 'Rivals', "Gift Card's", 'Robux'].map((cat) => (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => setMarketCategory(cat)}
-                      className={`w-full text-left rounded-xl px-3.5 py-2.5 text-xs font-medium transition-colors flex items-center justify-between ${
-                        marketCategory === cat
-                          ? 'bg-[#764AF1] text-white font-semibold'
-                          : 'text-zinc-300 hover:bg-white/[0.06] hover:text-white'
-                      }`}
-                    >
-                      <span>{cat}</span>
-                      <span className="text-[10px] opacity-75 font-mono">
-                        {cat === 'All Games'
-                          ? packages.length
-                          : packages.filter((p) => (p.category || 'Robux').toLowerCase() === cat.toLowerCase()).length}
-                      </span>
-                    </button>
-                  ))}
+                  {MARKETPLACE_CATEGORIES.map((cat) => {
+                    const activeCat = marketCategory === 'Robux' ? 'Robux' : 'All Games';
+                    const activeItems = packages.filter((p) => !isLegacyRemovedPackage(p));
+                    const count =
+                      cat === 'All Games'
+                        ? activeItems.length
+                        : activeItems.filter((p) => isRobuxCategory(p.category)).length;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setMarketCategory(cat)}
+                        className={`w-full text-left rounded-xl px-3.5 py-2.5 text-xs font-medium transition-colors flex items-center justify-between ${
+                          activeCat === cat
+                            ? 'bg-[#764AF1] text-white font-semibold'
+                            : 'text-zinc-300 hover:bg-white/[0.06] hover:text-white'
+                        }`}
+                      >
+                        <span>{cat}</span>
+                        <span className="text-[10px] opacity-75 font-mono">{count}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -3990,14 +4254,17 @@ export default function App() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
                   {packages
                     .filter((pkg) => {
-                      if (marketCategory !== 'All Games') {
-                        const pkgCat = (pkg.category || 'Robux').toLowerCase();
-                        const selCat = marketCategory.toLowerCase();
-                        if (pkgCat !== selCat) return false;
+                      if (isLegacyRemovedPackage(pkg)) return false;
+                      if (marketCategory === 'Robux' && !isRobuxCategory(pkg.category)) {
+                        return false;
                       }
                       if (marketSearch.trim()) {
                         const q = marketSearch.trim().toLowerCase();
-                        return pkg.title.toLowerCase().includes(q) || pkg.deliveryNote.toLowerCase().includes(q);
+                        return (
+                          pkg.title.toLowerCase().includes(q) ||
+                          pkg.deliveryNote.toLowerCase().includes(q) ||
+                          (pkg.tierLabel || '').toLowerCase().includes(q)
+                        );
                       }
                       return true;
                     })
@@ -4011,7 +4278,13 @@ export default function App() {
                       const cleanImg = sanitizeImage(pkg.image);
                       const hasDiscount = typeof pkg.originalPriceBdt === 'number' && pkg.originalPriceBdt > pkg.priceBdt;
                       const liveAvailable = groupSettings?.availableRobux ?? 25400;
-                      const isPkgOutOfStock = liveAvailable <= 0 || liveAvailable < pkg.robux;
+                      const isRobuxItem = isRobuxCategory(pkg.category);
+                      const isPkgOutOfStock = isRobuxItem
+                        ? liveAvailable <= 0 || liveAvailable < pkg.robux
+                        : false;
+                      const steamMatch = pkg.id.startsWith('pkg-steam-')
+                        ? pkg.title.match(/\$\d+/)?.[0]
+                        : null;
                       return (
                         <div
                           key={pkg.id}
@@ -4019,15 +4292,22 @@ export default function App() {
                         >
                           <div className="relative aspect-square rounded-xl bg-[#09070B] border border-white/[0.08] overflow-hidden flex items-center justify-center p-4">
                             <span className="absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1 rounded-full bg-violet-500/20 border border-violet-500/40 px-2.5 py-0.5 text-[10px] font-bold text-violet-300 uppercase">
-                              {pkg.category || 'Robux'}
+                              {isRobuxItem ? 'Robux' : 'All Games'}
                             </span>
-                            <span className="absolute top-2.5 right-2.5 z-10 inline-flex items-center gap-1 rounded-full bg-amber-500/20 border border-amber-500/40 px-2.5 py-0.5 text-[10px] font-bold text-amber-300 uppercase">
-                              SALE
-                            </span>
+                            {steamMatch ? (
+                              <span className="absolute top-2.5 right-2.5 z-10 inline-flex items-center gap-1 rounded-full bg-sky-500/25 border border-sky-400/50 px-2.5 py-0.5 text-[10px] font-bold text-sky-200 font-mono uppercase">
+                                {steamMatch} USD
+                              </span>
+                            ) : (
+                              <span className="absolute top-2.5 right-2.5 z-10 inline-flex items-center gap-1 rounded-full bg-amber-500/20 border border-amber-500/40 px-2.5 py-0.5 text-[10px] font-bold text-amber-300 uppercase">
+                                SALE
+                              </span>
+                            )}
                             {cleanImg ? (
                               <img
                                 src={cleanImg}
                                 alt={pkg.title}
+                                referrerPolicy="no-referrer"
                                 className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 rounded-lg"
                               />
                             ) : (
@@ -4088,9 +4368,14 @@ export default function App() {
         <div className="hero-cosmic-canvas">
           <RobuxBoard
             groupSettings={groupSettings}
-            packages={packages}
+            packages={robuxPackages}
             onQuickAction={() => {
-              const primaryPkg = selectedPackage || packages[0] || null;
+              const primaryPkg =
+                (selectedPackage && isRobuxCategory(selectedPackage.category)
+                  ? selectedPackage
+                  : robuxPackages[0]) ||
+                packages[0] ||
+                null;
               if (primaryPkg && (groupSettings?.availableRobux ?? 25400) > 0) {
                 handleBuyNow(primaryPkg);
               } else {
@@ -4211,13 +4496,13 @@ export default function App() {
               />
             )}
 
-            {packages.length === 0 ? (
+            {robuxPackages.length === 0 ? (
               <div className="rounded-2xl bg-[#110F1B] border border-white/[0.06] p-10 text-center text-sm text-zinc-400">
                 No Robux packages are currently listed. Sign in as Admin to add new packages.
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                {packages.map((pkg, idx) => {
+                {robuxPackages.map((pkg, idx) => {
                   const isSelected = selectedPackage?.id === pkg.id;
                   const displayArtwork = pkg.image?.trim() || DEFAULT_PRODUCT_IMAGE;
                   return (
@@ -4288,7 +4573,12 @@ export default function App() {
         {(() => {
           const liveAvailable = groupSettings?.availableRobux ?? 25400;
           const isOutOfStock = liveAvailable <= 0;
-          const primaryPkg = selectedPackage || packages[0] || null;
+          const primaryPkg =
+            (selectedPackage && isRobuxCategory(selectedPackage.category)
+              ? selectedPackage
+              : robuxPackages[0]) ||
+            packages[0] ||
+            null;
           return (
             <section className="py-10">
               <div className="max-w-6xl mx-auto px-6 space-y-4">
@@ -4480,7 +4770,7 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                      {packages.slice(0, 4).map((pkg) => {
+                      {robuxPackages.slice(0, 4).map((pkg) => {
                         const isPkgOutOfStock = liveAvailable <= 0 || liveAvailable < pkg.robux;
                         return (
                           <button
@@ -4573,7 +4863,9 @@ export default function App() {
               packageTitle: selectedPackage.title,
             });
           }}
-          onCompleteOrder={(trxId, senderPhone) => void handleCompleteOrder(trxId, senderPhone)}
+          onCompleteOrder={(trxId, senderPhone, deliveryAccount) =>
+            void handleCompleteOrder(trxId, senderPhone, deliveryAccount)
+          }
         />
 
         {/* LIVE CUSTOMER ORDER STATUS & CONFIRMATION TRACKER */}
@@ -4706,7 +4998,9 @@ export default function App() {
                 packageTitle: selectedPackage.title,
               });
             }}
-            onSubmitOrder={(trxId, senderPhone) => void handleCompleteOrder(trxId, senderPhone)}
+            onSubmitOrder={(trxId, senderPhone, deliveryAccount) =>
+              void handleCompleteOrder(trxId, senderPhone, deliveryAccount)
+            }
           />
         </Suspense>
       )}

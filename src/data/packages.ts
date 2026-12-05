@@ -33,6 +33,8 @@ export interface RegisteredUser {
   phone: string;
   password?: string;
   avatar?: string;
+  authMethod?: 'google' | 'email';
+  lastSignedInAt?: string;
   verificationTimer?: VerificationTimerState;
   verifiedRobloxTimers?: Record<string, VerificationTimerState>;
   updatedAtMs?: number;
@@ -194,61 +196,114 @@ export const UNJOINED_WARNING =
 export const PAYMENT_LOCKED_MESSAGE =
   'Complete group join and wait 15 days to unlock payment.';
 
+export const MARKETPLACE_CATEGORIES = ['All Games', 'Robux'] as const;
+
+export const LEGACY_REMOVED_PACKAGE_IDS = new Set([
+  'pkg-gift-10',
+  'pkg-gift-25',
+  'pkg-bf-boss',
+  'pkg-bf-mastery',
+  'pkg-bf-money',
+]);
+
+export const LEGACY_REMOVED_CATEGORIES = new Set([
+  'bloxfruits',
+  'mm2',
+  'bloxfruit physical fruit',
+  'rivals',
+  "gift card's",
+]);
+
+export function isRobuxCategory(category?: string): boolean {
+  const clean = typeof category === 'string' ? category.trim().toLowerCase() : '';
+  return !clean || clean === 'robux';
+}
+
+export function isLegacyRemovedPackage(pkg: { id?: string; category?: string }): boolean {
+  const id = typeof pkg.id === 'string' ? pkg.id.trim().toLowerCase() : '';
+  if (id && LEGACY_REMOVED_PACKAGE_IDS.has(id)) return true;
+  const cat = typeof pkg.category === 'string' ? pkg.category.trim().toLowerCase() : '';
+  if (cat && LEGACY_REMOVED_CATEGORIES.has(cat)) return true;
+  return false;
+}
+
 export const DEFAULT_ROBUX_PACKAGES: RobuxPackage[] = [
   {
-    id: 'pkg-gift-10',
-    robux: 800,
-    title: '10$ Gift Card',
-    tierLabel: 'Gift Card',
-    priceBdt: 1450,
-    originalPriceBdt: 1600,
-    deliveryNote: 'Instant Code',
-    image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
-    category: "Gift Card's",
+    id: 'pkg-mc-java',
+    robux: 1,
+    title: 'Minecraft Java Edition (For Windows)',
+    tierLabel: 'PC Windows Edition',
+    priceBdt: 2450,
+    originalPriceBdt: 2900,
+    deliveryNote: 'Windows Digital Key',
+    image: '/src/assets/images/minecraft_java_pc_1796462929109.jpg',
+    category: 'All Games',
   },
   {
-    id: 'pkg-gift-25',
-    robux: 2000,
-    title: '25$ Gift Card',
-    tierLabel: 'Gift Card',
-    priceBdt: 3520,
-    originalPriceBdt: 3800,
-    deliveryNote: 'Instant Code',
-    image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
-    category: "Gift Card's",
+    id: 'pkg-mc-bedrock',
+    robux: 1,
+    title: 'Minecraft Bedrock Edition (For Mobile)',
+    tierLabel: 'Mobile Edition',
+    priceBdt: 950,
+    originalPriceBdt: 1200,
+    deliveryNote: 'Android / iOS Edition',
+    image: '/src/assets/images/minecraft_bedrock_mobile_1796462929136.jpg',
+    category: 'All Games',
   },
   {
-    id: 'pkg-bf-boss',
-    robux: 350,
-    title: '2x Boss Drop',
-    tierLabel: 'Game Pass',
-    priceBdt: 300,
-    originalPriceBdt: 350,
-    deliveryNote: 'BloxFruits Gift',
-    image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
-    category: 'BloxFruits',
+    id: 'pkg-re9-requiem',
+    robux: 1,
+    title: 'Resident Evil 9 Requiem (For Windows)',
+    tierLabel: 'PC Windows Edition',
+    priceBdt: 5400,
+    originalPriceBdt: 6200,
+    deliveryNote: 'Steam / PC Key',
+    image: '/src/assets/images/re_requiem_pc_1796462930339.jpg',
+    category: 'All Games',
   },
   {
-    id: 'pkg-bf-mastery',
-    robux: 450,
-    title: '2x Mastery',
-    tierLabel: 'Game Pass',
-    priceBdt: 380,
-    originalPriceBdt: 450,
-    deliveryNote: 'BloxFruits Gift',
-    image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
-    category: 'BloxFruits',
+    id: 'pkg-steam-10',
+    robux: 1,
+    title: 'Steam $10 Dollar',
+    tierLabel: 'Steam Wallet',
+    priceBdt: 1350,
+    originalPriceBdt: 1500,
+    deliveryNote: 'Instant $10 USD Code',
+    image: '/src/assets/images/steam_wallet_card_1796462930722.jpg',
+    category: 'All Games',
   },
   {
-    id: 'pkg-bf-money',
-    robux: 450,
-    title: '2x Money',
-    tierLabel: 'Game Pass',
-    priceBdt: 380,
-    originalPriceBdt: 450,
-    deliveryNote: 'BloxFruits Gift',
-    image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
-    category: 'BloxFruits',
+    id: 'pkg-steam-20',
+    robux: 1,
+    title: 'Steam $20 Dollar',
+    tierLabel: 'Steam Wallet',
+    priceBdt: 2650,
+    originalPriceBdt: 2900,
+    deliveryNote: 'Instant $20 USD Code',
+    image: '/src/assets/images/steam_wallet_card_1796462930722.jpg',
+    category: 'All Games',
+  },
+  {
+    id: 'pkg-steam-100',
+    robux: 1,
+    title: 'Steam $100 Dollar',
+    tierLabel: 'Steam Wallet',
+    priceBdt: 12900,
+    originalPriceBdt: 13800,
+    deliveryNote: 'Instant $100 USD Code',
+    image: '/src/assets/images/steam_wallet_card_1796462930722.jpg',
+    category: 'All Games',
+  },
+  {
+    id: 'pkg-gtav-enhanced',
+    robux: 1,
+    title: 'GTA V Enhanced (For Windows)',
+    tierLabel: 'PC Windows Edition',
+    priceBdt: 2200,
+    originalPriceBdt: 2800,
+    deliveryNote: 'PC Digital Edition',
+    image: '/src/assets/images/gta_enhanced_pc_1796462930286.jpg',
+    category: 'All Games',
   },
   {
     id: 'pkg-400',

@@ -24,6 +24,7 @@ import {
   RobuxPackage,
   VerificationTimerState,
   formatCountdown,
+  isRobuxCategory,
   normalizeOrderStatus,
   sanitizeGroupUrl,
 } from '../data/packages';
@@ -65,7 +66,7 @@ interface VerificationAndPaymentSectionProps {
   onClearPaymentError?: () => void;
   onSelectPayment: (id: string) => void;
   onShowOutOfStock?: () => void;
-  onCompleteOrder: (transactionId: string, senderPhone?: string) => void | Promise<void>;
+  onCompleteOrder: (transactionId: string, senderPhone?: string, deliveryAccount?: string) => void | Promise<void>;
 }
 
 export function VerificationAndPaymentSection({
@@ -101,6 +102,7 @@ export function VerificationAndPaymentSection({
 }: VerificationAndPaymentSectionProps) {
   const [transactionIdInput, setTransactionIdInput] = useState('');
   const [senderPhoneInput, setSenderPhoneInput] = useState('');
+  const [deliveryAccountInput, setDeliveryAccountInput] = useState('');
   const [copiedPhone, setCopiedPhone] = useState(false);
   const [trxError, setTrxError] = useState<string | null>(null);
   const [showBkashPopup, setShowBkashPopup] = useState(false);
@@ -109,6 +111,7 @@ export function VerificationAndPaymentSection({
     if (orderReceipt) {
       setTransactionIdInput('');
       setSenderPhoneInput('');
+      setDeliveryAccountInput('');
       setTrxError(null);
     }
   }, [orderReceipt]);
@@ -119,11 +122,13 @@ export function VerificationAndPaymentSection({
     setTimeout(() => setCopiedPhone(false), 2500);
   };
 
-  const time = formatCountdown(remainingSeconds);
-  const isPaymentUnlocked = (isSignedIn && isGroupVerified && remainingSeconds === 0) || isAdmin;
-
   if (!selectedPackage) return null;
-  const isOutOfStock = availableRobux <= 0 || availableRobux < selectedPackage.robux;
+  const isRobuxPackage = isRobuxCategory(selectedPackage.category);
+  const time = formatCountdown(remainingSeconds);
+  const isPaymentUnlocked = isRobuxPackage
+    ? (isSignedIn && isGroupVerified && remainingSeconds === 0) || isAdmin
+    : isSignedIn || isAdmin;
+  const isOutOfStock = isRobuxPackage && (availableRobux <= 0 || availableRobux < selectedPackage.robux);
 
   return (
     <section
@@ -147,57 +152,57 @@ export function VerificationAndPaymentSection({
           </p>
         </div>
 
-        {/* Verification & Timer Panel */}
-        <div className="rounded-2xl bg-[#110F1B] border border-white/[0.08] p-6 sm:p-8 space-y-8">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-white/[0.08]">
-            <div>
-              <span className="text-xs text-zinc-400">Active Package Selection</span>
-              <div className="mt-1 flex items-baseline gap-3">
-                <span className="font-display text-2xl font-bold text-zinc-100">
-                  {selectedPackage.title}
+        {isRobuxPackage ? (
+          <div className="rounded-2xl bg-[#110F1B] border border-white/[0.08] p-6 sm:p-8 space-y-8">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-white/[0.08]">
+              <div>
+                <span className="text-xs text-zinc-400">Active Package Selection</span>
+                <div className="mt-1 flex items-baseline gap-3">
+                  <span className="font-display text-2xl font-bold text-zinc-100">
+                    {selectedPackage.title}
+                  </span>
+                  <span className="font-mono text-lg font-semibold text-violet-300 tabular-nums">
+                    ৳{selectedPackage.priceBdt} BDT
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 text-xs text-zinc-400">
+                <span>Roblox Account:</span>
+                <span className="font-mono text-zinc-200">
+                  {robloxUsername.trim() ? robloxUsername.trim() : 'Not Verified'}
                 </span>
-                <span className="font-mono text-lg font-semibold text-violet-300 tabular-nums">
-                  ৳{selectedPackage.priceBdt} BDT
+                <span aria-hidden="true">·</span>
+                <span
+                  className={`inline-flex items-center gap-1.5 font-medium ${
+                    isPaymentUnlocked
+                      ? 'text-emerald-400'
+                      : isGroupVerified
+                      ? 'text-violet-300'
+                      : 'text-zinc-300'
+                  }`}
+                >
+                  {isPaymentUnlocked ? (
+                    <>
+                      <Unlock className="w-3.5 h-3.5" aria-hidden="true" />
+                      Payment Unlocked
+                    </>
+                  ) : isGroupVerified ? (
+                    <>
+                      <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                      15-Day Wait Active
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                      Verification Required
+                    </>
+                  )}
                 </span>
               </div>
             </div>
 
-            <div className="flex items-center gap-3 text-xs text-zinc-400">
-              <span>Roblox Account:</span>
-              <span className="font-mono text-zinc-200">
-                {robloxUsername.trim() ? robloxUsername.trim() : 'Not Verified'}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span
-                className={`inline-flex items-center gap-1.5 font-medium ${
-                  isPaymentUnlocked
-                    ? 'text-emerald-400'
-                    : isGroupVerified
-                    ? 'text-violet-300'
-                    : 'text-zinc-300'
-                }`}
-              >
-                {isPaymentUnlocked ? (
-                  <>
-                    <Unlock className="w-3.5 h-3.5" aria-hidden="true" />
-                    Payment Unlocked
-                  </>
-                ) : isGroupVerified ? (
-                  <>
-                    <Clock className="w-3.5 h-3.5" aria-hidden="true" />
-                    15-Day Wait Active
-                  </>
-                ) : (
-                  <>
-                    <Lock className="w-3.5 h-3.5" aria-hidden="true" />
-                    Verification Required
-                  </>
-                )}
-              </span>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
             {/* Left: Group Verification Controls */}
             <div className="lg:col-span-6 space-y-5">
               <div>
@@ -458,6 +463,54 @@ export function VerificationAndPaymentSection({
             </div>
           </div>
         </div>
+        ) : (
+          <div className="rounded-2xl bg-[#110F1B] border border-emerald-500/30 p-6 sm:p-8 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-white/[0.08]">
+              <div>
+                <span className="text-xs text-emerald-300 font-medium">Instant Game &amp; Wallet Checkout</span>
+                <div className="mt-1 flex items-baseline gap-3">
+                  <span className="font-display text-2xl font-bold text-zinc-100">
+                    {selectedPackage.title}
+                  </span>
+                  <span className="font-mono text-lg font-semibold text-violet-300 tabular-nums">
+                    ৳{selectedPackage.priceBdt} BDT
+                  </span>
+                </div>
+              </div>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 px-3.5 py-1.5 text-xs font-semibold text-emerald-300 self-start sm:self-center">
+                <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+                No 15-Day Hold Required
+              </span>
+            </div>
+            {!isSignedIn ? (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs text-zinc-300">Sign in to complete your instant payment for {selectedPackage.title}.</p>
+                <button
+                  type="button"
+                  onClick={onRequireSignIn}
+                  className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-full bg-[#764AF1] px-5 py-2 text-xs font-semibold text-white hover:bg-[#855DF7] transition-colors"
+                >
+                  <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Sign In to Pay</span>
+                </button>
+              </div>
+            ) : (
+              <div>
+                <label htmlFor="inline-delivery-account" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  Delivery Email or Steam / Microsoft Account <span className="text-zinc-500">(Optional)</span>
+                </label>
+                <input
+                  id="inline-delivery-account"
+                  type="text"
+                  value={deliveryAccountInput}
+                  onChange={(e) => setDeliveryAccountInput(e.target.value)}
+                  placeholder="Leave blank to deliver to your signed-in Gmail"
+                  className="w-full min-h-[44px] rounded-lg bg-[#0A090F] border border-white/10 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#764AF1]"
+                />
+              </div>
+            )}
+          </div>
+        )}
 
         {/* PAYMENT SECTION */}
         <div
@@ -499,13 +552,15 @@ export function VerificationAndPaymentSection({
                   <>
                     <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
                     <span>
-                      Group verification and 15-day wait completed. Select a payment method below.
+                      {isRobuxPackage
+                        ? 'Group verification and 15-day wait completed. Select a payment method below.'
+                        : 'Instant digital delivery enabled. Select a payment method below.'}
                     </span>
                   </>
                 ) : (
                   <>
                     <Lock className="w-4 h-4 shrink-0 text-violet-300" aria-hidden="true" />
-                    <span>{PAYMENT_LOCKED_MESSAGE}</span>
+                    <span>{isRobuxPackage ? PAYMENT_LOCKED_MESSAGE : 'Sign in to unlock payment methods.'}</span>
                   </>
                 )}
               </p>
@@ -526,7 +581,9 @@ export function VerificationAndPaymentSection({
                   ? `Out of Stock · ${availableRobux.toLocaleString()} Robux`
                   : isPaymentUnlocked
                   ? 'Unlocked · Ready'
-                  : 'Unavailable - 15 days pending'}
+                  : isRobuxPackage
+                  ? 'Unavailable - 15 days pending'
+                  : 'Sign In Required'}
               </div>
             </div>
           </div>
@@ -605,7 +662,7 @@ export function VerificationAndPaymentSection({
                     ) : !isPaymentUnlocked ? (
                       <span className="inline-flex items-center gap-1.5 text-zinc-400">
                         <Lock className="w-3.5 h-3.5 text-zinc-500 shrink-0" aria-hidden="true" />
-                        Unavailable - 15 days pending
+                        {isRobuxPackage ? 'Unavailable - 15 days pending' : 'Sign In Required'}
                       </span>
                     ) : isOutOfStock ? (
                       <span className="inline-flex items-center gap-1.5 text-red-400 font-semibold">
@@ -741,7 +798,11 @@ export function VerificationAndPaymentSection({
                     }
                     setTrxError(null);
                     onClearPaymentError?.();
-                    void onCompleteOrder(cleanTrx, cleanSender || undefined);
+                    void onCompleteOrder(
+                      cleanTrx,
+                      cleanSender || undefined,
+                      !isRobuxPackage ? deliveryAccountInput.trim() || undefined : undefined
+                    );
                   }}
                   className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full px-6 py-2.5 text-sm font-semibold transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#764AF1] ${
                     isOutOfStock
@@ -846,9 +907,13 @@ export function VerificationAndPaymentSection({
                       {isCancelled
                         ? 'This order was marked Cancelled by Admin.'
                         : isDelivered
-                        ? 'Admin confirmed and completed your Robux delivery! Check your Roblox account balance.'
+                        ? isRobuxPackage
+                          ? 'Admin confirmed and completed your Robux delivery! Check your Roblox account balance.'
+                          : 'Admin confirmed and completed your digital delivery! Check your account and email.'
                         : isConfirmedByAdmin
-                        ? 'Your order has been confirmed by Admin! Your Robux payout is approved for delivery.'
+                        ? isRobuxPackage
+                          ? 'Your order has been confirmed by Admin! Your Robux payout is approved for delivery.'
+                          : 'Your order has been confirmed by Admin! Your game / Steam code delivery is in progress.'
                         : isFlagged
                         ? liveReceiptOrder?.paymentFlagReason || orderReceipt.flagMessage || 'Payment amount or sender details differed from the invoice and was flagged for Admin review.'
                         : 'Order submitted! Once Admin confirms your order (or matches your payment SMS on 01764088123), your confirmation status will update automatically below.'}

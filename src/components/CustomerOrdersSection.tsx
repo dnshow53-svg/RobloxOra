@@ -94,13 +94,13 @@ export function CustomerOrdersSection({
               <div>
                 <h3 className="font-display text-base font-bold text-emerald-300">
                   {confirmedOrders[0].status === 'Completed'
-                    ? `Order #${confirmedOrders[0].orderNumber} Confirmed & Robux Delivered!`
+                    ? `Order #${confirmedOrders[0].orderNumber} Confirmed & Delivered!`
                     : `Order #${confirmedOrders[0].orderNumber} Confirmed by Admin!`}
                 </h3>
                 <p className="mt-1 text-xs text-zinc-200 leading-relaxed">
                   {confirmedOrders[0].status === 'Completed'
-                    ? `${confirmedOrders[0].packageTitle} has been marked Completed for Roblox account "${confirmedOrders[0].robloxUsername}".`
-                    : `Admin confirmed your ${confirmedOrders[0].packageTitle} order for "${confirmedOrders[0].robloxUsername}". Your Robux payout is approved for delivery.`}
+                    ? `${confirmedOrders[0].packageTitle} has been marked Completed for "${confirmedOrders[0].robloxUsername}".`
+                    : `Admin confirmed your ${confirmedOrders[0].packageTitle} order for "${confirmedOrders[0].robloxUsername}". Your delivery is approved.`}
                 </p>
               </div>
             </div>
@@ -141,6 +141,8 @@ export function CustomerOrdersSection({
               const isWaitingAndReady =
                 order.status === 'Waiting' && holdProgress.hasHold && holdProgress.isComplete;
 
+              const isDigitalGameOrder = !holdProgress.hasHold && order.robuxAmount === 1;
+
               const statusBadge =
                 order.status === 'Completed'
                   ? 'Confirmed & Delivered'
@@ -156,9 +158,13 @@ export function CustomerOrdersSection({
 
               const statusDescription =
                 order.status === 'Completed'
-                  ? 'Admin confirmed and completed your Robux delivery.'
+                  ? isDigitalGameOrder
+                    ? 'Admin confirmed and completed your game / wallet delivery.'
+                    : 'Admin confirmed and completed your Robux delivery.'
                   : order.status === 'Approved'
-                  ? 'Admin confirmed your payment and approved your order for Robux payout.'
+                  ? isDigitalGameOrder
+                    ? 'Admin confirmed your payment and approved your game / wallet delivery.'
+                    : 'Admin confirmed your payment and approved your order for Robux payout.'
                   : order.status === 'Cancelled'
                   ? 'This order was cancelled. Contact support if you need help.'
                   : isWaitingAndReady
@@ -167,17 +173,24 @@ export function CustomerOrdersSection({
                   ? 'Waiting for your 15-day Roblox group hold timer to finish before submitting payment.'
                   : 'Your payment is submitted and awaiting Admin confirmation in the Admin Panel.';
 
-              const steps = [
-                {
-                  label: '15-Day Hold',
-                  done:
-                    !isCancelled &&
-                    (order.status !== 'Waiting' || isWaitingAndReady),
-                },
-                { label: 'Order Placed', done: hasPaid },
-                { label: 'Admin Confirmed', done: isConfirmed },
-                { label: 'Robux Delivered', done: isCompleted },
-              ];
+              const steps = isDigitalGameOrder
+                ? [
+                    { label: 'Instant Check', done: !isCancelled },
+                    { label: 'Order Placed', done: hasPaid },
+                    { label: 'Admin Confirmed', done: isConfirmed },
+                    { label: 'Delivered', done: isCompleted },
+                  ]
+                : [
+                    {
+                      label: '15-Day Hold',
+                      done:
+                        !isCancelled &&
+                        (order.status !== 'Waiting' || isWaitingAndReady),
+                    },
+                    { label: 'Order Placed', done: hasPaid },
+                    { label: 'Admin Confirmed', done: isConfirmed },
+                    { label: 'Robux Delivered', done: isCompleted },
+                  ];
 
               return (
                 <article
@@ -343,8 +356,10 @@ export function CustomerOrdersSection({
 
                   <div className="rounded-lg bg-[#161422] border border-white/[0.06] p-3.5 grid grid-cols-2 gap-y-2 gap-x-4 text-xs">
                     <div>
-                      <span className="text-zinc-500 block text-[11px]">Roblox Account</span>
-                      <span className="font-mono text-zinc-100">
+                      <span className="text-zinc-500 block text-[11px]">
+                        {isDigitalGameOrder ? 'Delivery Account' : 'Roblox Account'}
+                      </span>
+                      <span className="font-mono text-zinc-100 truncate block">
                         {order.robloxUsername || 'Verified Member'}
                       </span>
                     </div>

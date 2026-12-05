@@ -464,6 +464,60 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidStoreUser(data, userId) {
+      return data.keys().hasAll([
+          'id',
+          'name',
+          'email',
+          'phone',
+          'authMethod',
+          'createdAtIso',
+          'lastSignedInIso',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'name',
+          'email',
+          'phone',
+          'avatar',
+          'authMethod',
+          'robloxUsername',
+          'robloxVerified',
+          'unlockAtMs',
+          'createdAtIso',
+          'lastSignedInIso',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && data.id == userId
+        && isValidId(data.id)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 160
+        && data.phone is string
+        && data.phone.size() <= 40
+        && (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 350000))
+        && data.authMethod is string
+        && data.authMethod in ['google', 'email']
+        && (!('robloxUsername' in data) || (data.robloxUsername is string && data.robloxUsername.size() <= 40))
+        && (!('robloxVerified' in data) || data.robloxVerified is bool)
+        && (!('unlockAtMs' in data) || ((data.unlockAtMs is int || data.unlockAtMs is float) && data.unlockAtMs >= 0))
+        && data.createdAtIso is string
+        && data.createdAtIso.size() >= 10
+        && data.createdAtIso.size() <= 64
+        && data.lastSignedInIso is string
+        && data.lastSignedInIso.size() >= 10
+        && data.lastSignedInIso.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Public Storefront Packages (No PII; Admin-only writes)
     match /packages/{packageId} {
       allow get: if isValidId(packageId);
@@ -684,6 +738,59 @@ service cloud.firestore {
 
       allow update: if false;
       allow delete: if false;
+    }
+
+    // Store Customer Directory (PII-protected; Admin lists all, customers access own record only)
+    match /storeUsers/{userId} {
+      allow get: if isValidId(userId) && (
+        isAdmin() ||
+        (isSignedIn() && 'email' in request.auth.token && existing().email.lower() == request.auth.token.email.lower())
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && 'email' in request.auth.token && resource.data.email.lower() == request.auth.token.email.lower()
+      );
+
+      allow create: if isValidId(userId)
+        && isValidStoreUser(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isSignedIn()
+            && 'email' in request.auth.token
+            && incoming().email.lower() == request.auth.token.email.lower()
+          )
+        );
+
+      allow update: if isValidId(userId)
+        && isValidStoreUser(incoming(), userId)
+        && incoming().id == existing().id
+        && incoming().email.lower() == existing().email.lower()
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdAtIso == existing().createdAtIso
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'phone',
+          'avatar',
+          'authMethod',
+          'robloxUsername',
+          'robloxVerified',
+          'unlockAtMs',
+          'lastSignedInIso',
+          'updatedAt'
+        ])
+        && (
+          isAdmin() ||
+          (
+            isSignedIn()
+            && 'email' in request.auth.token
+            && existing().email.lower() == request.auth.token.email.lower()
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(userId);
     }
 
     // Users root collection (PII-isolated, owner-only)

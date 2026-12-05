@@ -580,6 +580,83 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "StoreUser": {
+      "title": "StoreUser",
+      "description": "Synced storefront customer directory record visible exclusively to the store administrator and the owning customer.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40
+        },
+        "avatar": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 350000
+        },
+        "authMethod": {
+          "type": "string",
+          "enum": ["google", "email"]
+        },
+        "robloxUsername": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40
+        },
+        "robloxVerified": {
+          "type": "boolean"
+        },
+        "unlockAtMs": {
+          "type": "number"
+        },
+        "createdAtIso": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "lastSignedInIso": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "email",
+        "phone",
+        "authMethod",
+        "createdAtIso",
+        "lastSignedInIso",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -618,6 +695,10 @@
     "/publicFeed/{feedId}": {
       "schema": { "$ref": "#/entities/PublicFeedItem" },
       "description": "Anonymized zero-PII storefront live-feed summaries."
+    },
+    "/storeUsers/{userId}": {
+      "schema": { "$ref": "#/entities/StoreUser" },
+      "description": "Registered and Google-signed-in storefront customer directory for Admin Users panel."
     }
   }
 }

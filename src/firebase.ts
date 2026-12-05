@@ -30,6 +30,7 @@ import {
   GroupSettings,
   OrderRecord,
   PaymentSecurityLog,
+  RegisteredUser,
   RobuxPackage,
   normalizeOrderStatus,
 } from './data/packages';
@@ -1252,6 +1253,250 @@ export function subscribePaymentSecurityLogs(
           };
         })
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      onData(items);
+    },
+      (error) => {
+        try {
+          handleFirestoreError(error, OperationType.LIST, path);
+        } catch (wrapped) {
+          if (onError && wrapped instanceof Error) {
+            onError(wrapped);
+          }
+        }
+      }
+    );
+}
+
+export function getStoreUserDocId(email: string): string {
+  const clean = email.trim().toLowerCase().replace(/[^a-z0-9]/g, '-');
+  return sanitizeDocId(`u-${clean || Date.now()}`);
+}
+
+function extractRobloxStatusForStoreUser(user: RegisteredUser): {
+  robloxUsername?: string;
+  robloxVerified?: boolean;
+  unlockAtMs?: number;
+} {
+  if (
+    user.verificationTimer?.robloxUsername &&
+    user.verificationTimer.robloxUsername.trim()
+  ) {
+    return {
+      robloxUsername: user.verificationTimer.robloxUsername.trim().slice(0, 40),
+      robloxVerified: Boolean(user.verificationTimer.isGroupVerified),
+      unlockAtMs: Math.max(0, Number(user.verificationTimer.unlockAtMs) || 0),
+    };
+  }
+  if (user.verifiedRobloxTimers) {
+    const entries = Object.values(user.verifiedRobloxTimers)
+      .filter((t) => t && t.robloxUsername && t.robloxUsername.trim())
+      .sort((a, b) => (b.verifiedAtMs || 0) - (a.verifiedAtMs || 0));
+    const latestVerified = entries.find((e) => e.isGroupVerified) || entries[0];
+    if (latestVerified) {
+      return {
+        robloxUsername: latestVerified.robloxUsername.trim().slice(0, 40),
+        robloxVerified: Boolean(latestVerified.isGroupVerified),
+        unlockAtMs: Math.max(0, Number(latestVerified.unlockAtMs) || 0),
+      };
+    }
+  }
+  return {};
+}
+
+function mapStoreUserDoc(docSnap: {
+  id: string;
+  data: () => Record<string, unknown>;
+}): RegisteredUser {
+  const d = docSnap.data();
+  const ts = d.updatedAt as { toMillis?: () => number } | null;
+  const createdAtIso =
+    typeof d.createdAtIso === 'string' && d.createdAtIso.length >= 10
+      ? d.createdAtIso
+      : new Date().toISOString();
+  const lastSignedInIso =
+    typeof d.lastSignedInIso === 'string' && d.lastSignedInIso.length >= 10
+      ? d.lastSignedInIso
+      : createdAtIso;
+  const authMethod: 'google' | 'email' =
+    d.authMethod === 'google' ? 'google' : 'email';
+  const robloxUsername =
+    typeof d.robloxUsername === 'string' ? d.robloxUsername.trim() : '';
+  const robloxVerified = Boolean(d.robloxVerified);
+  const unlockAtMs = Math.max(0, Number(d.unlockAtMs) || 0);
+
+  const verificationTimer =
+    robloxUsername
+      ? {
+          hasClickedGroupLink: true,
+          isGroupVerified: robloxVerified,
+          unlockAtMs,
+          verifiedAtMs:
+            unlockAtMs > 15 * 24 * 60 * 60 * 1000
+              ? Math.max(1, unlockAtMs - 15 * 24 * 60 * 60 * 1000)
+              : ts && typeof ts.toMillis === 'function'
+              ? ts.toMillis()
+              : Date.now(),
+          robloxUsername,
+          robloxUserId: null,
+        }
+      : undefined;
+
+  return {
+    id: String(d.id || docSnap.id),
+    name: String(d.name || 'Customer'),
+    email: String(d.email || '').trim().toLowerCase(),
+    phone: String(d.phone || '').trim(),
+    password: '',
+    avatar: typeof d.avatar === 'string' && d.avatar.trim() ? d.avatar.trim() : '',
+    authMethod,
+    lastSignedInAt: lastSignedInIso,
+    createdAt: createdAtIso,
+    updatedAtMs:
+      ts && typeof ts.toMillis === 'function'
+        ? ts.toMillis()
+        : new Date(lastSignedInIso).getTime() || Date.now(),
+    ...(verificationTimer ? { verificationTimer } : {}),
+  };
+}
+
+export async function upsertStoreUser(
+  user: RegisteredUser,
+  options?: { authMethod?: 'google' | 'email'; isAdminMode?: boolean }
+): Promise<void> {
+  const cleanEmail = String(user.email || '').trim().toLowerCase().slice(0, 160);
+  if (!cleanEmail || cleanEmail.length < 3) return;
+
+  const docId = getStoreUserDocId(cleanEmail);
+  const path = `storeUsers/${docId}`;
+  const ref = doc(db, 'storeUsers', docId);
+  const isAdminMode = options?.isAdminMode ?? false;
+
+  const cleanName = (
+    String(user.name || '').trim() || cleanEmail.split('@')[0] || 'Customer'
+  ).slice(0, 120);
+  const cleanPhone = String(user.phone || '').trim().slice(0, 40);
+  const rawAvatar = typeof user.avatar === 'string' ? user.avatar.trim() : '';
+  const cleanAvatar = rawAvatar.length <= 345000 ? rawAvatar : '';
+  const authMethod: 'google' | 'email' =
+    options?.authMethod ||
+    user.authMethod ||
+    (cleanPhone ? 'email' : 'google');
+  const createdAtIso =
+    typeof user.createdAt === 'string' && user.createdAt.trim().length >= 10
+      ? user.createdAt.trim().slice(0, 64)
+      : new Date().toISOString();
+  const lastSignedInIso =
+    typeof user.lastSignedInAt === 'string' && user.lastSignedInAt.trim().length >= 10
+      ? user.lastSignedInAt.trim().slice(0, 64)
+      : new Date().toISOString();
+  const robloxInfo = extractRobloxStatusForStoreUser(user);
+
+  const updateFields: Record<string, unknown> = {
+    name: cleanName,
+    phone: cleanPhone,
+    avatar: cleanAvatar,
+    authMethod,
+    lastSignedInIso,
+    updatedAt: serverTimestamp(),
+    ...(robloxInfo.robloxUsername
+      ? {
+          robloxUsername: robloxInfo.robloxUsername,
+          robloxVerified: Boolean(robloxInfo.robloxVerified),
+          unlockAtMs: robloxInfo.unlockAtMs ?? 0,
+        }
+      : {}),
+  };
+
+  const createPayload: Record<string, unknown> = {
+    id: docId,
+    name: cleanName,
+    email: cleanEmail,
+    phone: cleanPhone,
+    authMethod,
+    createdAtIso,
+    lastSignedInIso,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    ...(cleanAvatar ? { avatar: cleanAvatar } : {}),
+    ...(robloxInfo.robloxUsername
+      ? {
+          robloxUsername: robloxInfo.robloxUsername,
+          robloxVerified: Boolean(robloxInfo.robloxVerified),
+          unlockAtMs: robloxInfo.unlockAtMs ?? 0,
+        }
+      : {}),
+  };
+
+  try {
+    if (!isAdminMode) {
+      try {
+        await updateDoc(ref, updateFields);
+      } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          code === 'not-found' ||
+          code === 'permission-denied' ||
+          msg.includes('No document to update') ||
+          msg.includes('not-found')
+        ) {
+          await setDoc(ref, createPayload);
+        } else {
+          throw err;
+        }
+      }
+      return;
+    }
+
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, createPayload);
+    } else {
+      await updateDoc(ref, updateFields);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchStoreUsersFromServer(): Promise<RegisteredUser[]> {
+  const path = 'storeUsers';
+  try {
+    const snapshot = await getDocsFromServer(collection(db, path));
+    return snapshot.docs
+      .map((docSnap) => mapStoreUserDoc(docSnap))
+      .filter((u) => Boolean(u.email))
+      .sort(
+        (a, b) =>
+          new Date(b.lastSignedInAt || b.createdAt).getTime() -
+          new Date(a.lastSignedInAt || a.createdAt).getTime()
+      );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export function subscribeStoreUsers(
+  onData: (users: RegisteredUser[]) => void,
+  onError?: (error: Error) => void
+) {
+  const path = 'storeUsers';
+  const col = collection(db, path);
+
+  return onSnapshot(
+    col,
+    (snapshot) => {
+      const items: RegisteredUser[] = snapshot.docs
+        .map((docSnap) => mapStoreUserDoc(docSnap))
+        .filter((u) => Boolean(u.email))
+        .sort(
+          (a, b) =>
+            new Date(b.lastSignedInAt || b.createdAt).getTime() -
+            new Date(a.lastSignedInAt || a.createdAt).getTime()
+        );
       onData(items);
     },
     (error) => {

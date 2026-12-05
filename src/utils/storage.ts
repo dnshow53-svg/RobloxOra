@@ -8,11 +8,13 @@ import {
   SessionState,
   TARGET_GROUP_ID,
   VerificationTimerState,
+  isLegacyRemovedPackage,
   normalizeOrderStatus,
 } from '../data/packages';
 
 const KEYS = {
   PACKAGES: 'bloxmint_packages_v1',
+  CATALOG_V3_MIGRATED: 'robuxora_catalog_v3_migrated',
   USERS: 'bloxmint_users_v1',
   SESSION: 'bloxmint_session_v1',
   CUSTOMER_TOKEN: 'robuxora_user_token_v1',
@@ -47,9 +49,15 @@ export function loadPackages(): RobuxPackage[] {
   );
   if (!stored || !Array.isArray(stored) || stored.length === 0) {
     safeWrite(KEYS.PACKAGES, DEFAULT_ROBUX_PACKAGES);
+    try {
+      window.localStorage.setItem(KEYS.CATALOG_V3_MIGRATED, 'true');
+    } catch {
+      // ignore storage quota errors
+    }
     return DEFAULT_ROBUX_PACKAGES;
   }
-  return stored.map((pkg) => ({
+
+  let mapped: RobuxPackage[] = stored.map((pkg) => ({
     id: pkg.id,
     robux: pkg.robux,
     title: pkg.title,
@@ -70,6 +78,35 @@ export function loadPackages(): RobuxPackage[] {
       ? { updatedAtMs: pkg.updatedAtMs }
       : {}),
   }));
+
+  let migratedFlag = false;
+  try {
+    migratedFlag = window.localStorage.getItem(KEYS.CATALOG_V3_MIGRATED) === 'true';
+  } catch {
+    migratedFlag = false;
+  }
+
+  if (!migratedFlag) {
+    const deletedArr = safeRead<string[]>('robuxora_deleted_pkg_ids_v1', []);
+    const deletedSet = new Set(Array.isArray(deletedArr) ? deletedArr : []);
+    const filtered = mapped.filter((pkg) => !isLegacyRemovedPackage(pkg));
+    const existingIds = new Set(filtered.map((p) => p.id));
+    for (const def of DEFAULT_ROBUX_PACKAGES) {
+      if (!existingIds.has(def.id) && !deletedSet.has(def.id)) {
+        filtered.push(def);
+        existingIds.add(def.id);
+      }
+    }
+    mapped = filtered.sort((a, b) => a.robux - b.robux);
+    safeWrite(KEYS.PACKAGES, mapped);
+    try {
+      window.localStorage.setItem(KEYS.CATALOG_V3_MIGRATED, 'true');
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  return mapped;
 }
 
 export function savePackages(packages: RobuxPackage[]): void {
