@@ -46,6 +46,8 @@ import {
   EMPTY_TIMER_STATE,
   clearPackageIdDeleted,
   clearPackageIdDirty,
+  dequeuePendingCloudOrder,
+  enqueuePendingCloudOrder,
   isGroupSettingsDirty,
   loadAdminToken,
   loadCustomerToken,
@@ -55,6 +57,7 @@ import {
   loadGroupSettings,
   loadOrders,
   loadPackages,
+  loadPendingCloudOrders,
   loadPushedOrderIds,
   loadPushedPackageIds,
   loadSession,
@@ -175,6 +178,59 @@ function pickFresherOrder(existingOrder: OrderRecord, candidateOrder: OrderRecor
   const existingTs = new Date(existingOrder.confirmedAt || existingOrder.createdAt).getTime() || 0;
   const candidateTs = new Date(candidateOrder.confirmedAt || candidateOrder.createdAt).getTime() || 0;
   return candidateTs > existingTs ? candidateOrder : existingOrder;
+}
+
+function deduplicateSupersededWaitingOrders(
+  ordersList: OrderRecord[],
+  cleanupCloud: boolean
+): OrderRecord[] {
+  const paidOrders = ordersList.filter(
+    (o) =>
+      o.status === 'Pending' ||
+      o.status === 'Approved' ||
+      o.status === 'Completed'
+  );
+  if (paidOrders.length === 0) return ordersList;
+
+  const supersededIds = new Set<string>();
+  for (const w of ordersList) {
+    if (w.status !== 'Waiting') continue;
+    const wEmail = w.userEmail.trim().toLowerCase();
+    const isSuperseded = paidOrders.some((p) => {
+      if (p.id === w.id) return false;
+      if (p.id.startsWith(`${w.id}-paid-`) || p.id.startsWith(`${w.id}-p-`)) {
+        return true;
+      }
+      const pEmail = p.userEmail.trim().toLowerCase();
+      if (pEmail !== wEmail) return false;
+      if (
+        typeof w.verifiedAtMs === 'number' &&
+        w.verifiedAtMs > 0 &&
+        typeof p.verifiedAtMs === 'number' &&
+        p.verifiedAtMs === w.verifiedAtMs
+      ) {
+        return true;
+      }
+      if (w.orderNumber && p.orderNumber && w.orderNumber === p.orderNumber) {
+        return true;
+      }
+      return false;
+    });
+    if (isSuperseded) {
+      supersededIds.add(w.id);
+    }
+  }
+
+  if (supersededIds.size === 0) return ordersList;
+
+  if (cleanupCloud) {
+    for (const oldWaitId of supersededIds) {
+      markOrderIdDeleted(oldWaitId);
+      void removeStoreOrder(oldWaitId).catch(() => {});
+    }
+  }
+
+  return ordersList.filter((o) => !supersededIds.has(o.id));
 }
 
 function mergeRegisteredUserRecords(
@@ -656,6 +712,8 @@ export default function App() {
   verifiedPaymentsRef.current = verifiedPayments;
   const inFlightDeletedPaymentIdsRef = useRef<Set<string>>(new Set());
   const inFlightReconcileOrderIdsRef = useRef<Set<string>>(new Set());
+  const isFlushingPendingCloudRef = useRef(false);
+  const isRefreshingCloudOrdersRef = useRef(false);
 
   const getAdminAuthHeaders = useCallback((includeJson = true): Record<string, string> => {
     const headers: Record<string, string> = {};
@@ -992,20 +1050,20 @@ export default function App() {
             // ignore
           }
         }
-        const canWriteCloudOrder =
-          isCloudConnectedRef.current ||
-          Boolean(
-            firebaseUserRef.current?.emailVerified &&
-              firebaseUserRef.current.email?.toLowerCase() === userEmail.toLowerCase()
-          );
-        if (canWriteCloudOrder) {
-          await upsertStoreOrder(waitingOrder, {
+        try {
+          const writtenId = await upsertStoreOrder(waitingOrder, {
             isAdminMode: isCloudConnectedRef.current,
             mode: existing ? 'update' : 'create',
-          }).catch(() => {});
+          });
+          dequeuePendingCloudOrder(waitingOrder.id);
+          if (writtenId) markOrderIdPushed(writtenId);
+        } catch (err) {
+          console.warn('Cloud waiting order write warning:', err);
+          enqueuePendingCloudOrder(waitingOrder);
         }
       } catch {
-        // Offline fallback preserved in localStorage
+        // Offline fallback preserved in localStorage & retry queue
+        enqueuePendingCloudOrder(waitingOrder);
       } finally {
         inFlightOrderIdsRef.current.delete(waitingOrder.id);
       }
@@ -1049,18 +1107,10 @@ export default function App() {
         });
         if (postRes.ok) markOrderIdPushed(updatedOrder.id);
       }
-      const canWriteCloudOrder =
-        isCloudConnectedRef.current ||
-        Boolean(
-          firebaseUserRef.current?.emailVerified &&
-            firebaseUserRef.current.email?.toLowerCase() === userEmail.toLowerCase()
-        );
-      if (canWriteCloudOrder) {
-        await upsertStoreOrder(updatedOrder, {
-          isAdminMode: isCloudConnectedRef.current,
-          mode: 'update',
-        }).catch(() => {});
-      }
+      await upsertStoreOrder(updatedOrder, {
+        isAdminMode: isCloudConnectedRef.current,
+        mode: 'update',
+      }).catch(() => {});
     } catch {
       // ignore offline
     } finally {
@@ -1622,9 +1672,12 @@ export default function App() {
           byId.set(lo.id, pickFresherOrder(lo, currentMerged));
         }
       }
-      const sortedOrders = Array.from(byId.values()).sort(
-        (a, b) =>
-          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      const sortedOrders = deduplicateSupersededWaitingOrders(
+        Array.from(byId.values()).sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        ),
+        sessionRef.current?.role === 'admin' && isCloudConnectedRef.current
       );
       setOrders(sortedOrders);
       saveOrders(sortedOrders);
@@ -1875,6 +1928,29 @@ export default function App() {
     } finally {
       isSyncingRef.current = false;
     }
+
+    if (!isFlushingPendingCloudRef.current) {
+      const queuedCloudOrders = loadPendingCloudOrders();
+      if (queuedCloudOrders.length > 0) {
+        isFlushingPendingCloudRef.current = true;
+        try {
+          for (const queued of queuedCloudOrders) {
+            try {
+              const writtenId = await upsertStoreOrder(queued, {
+                isAdminMode: isCloudConnectedRef.current,
+                mode: queued.status === 'Waiting' ? 'create' : 'update',
+              });
+              dequeuePendingCloudOrder(queued.id);
+              if (writtenId) markOrderIdPushed(writtenId);
+            } catch {
+              // Retain in queue for next sync attempt
+            }
+          }
+        } finally {
+          isFlushingPendingCloudRef.current = false;
+        }
+      }
+    }
   }, [getAdminAuthHeaders, getCustomerAuthHeaders, persistUserVerificationTimer]);
 
   useEffect(() => {
@@ -2075,13 +2151,18 @@ export default function App() {
         }
       }
 
-      const mergedOrders = Array.from(byOrderId.values()).sort(
-        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      const mergedOrders = deduplicateSupersededWaitingOrders(
+        Array.from(byOrderId.values()).sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        ),
+        true
       );
       setOrders(mergedOrders);
       saveOrders(mergedOrders);
 
+      const activeMergedIds = new Set(mergedOrders.map((o) => o.id));
       for (const ord of localOrdersToPush) {
+        if (!activeMergedIds.has(ord.id)) continue;
         await upsertStoreOrder(ord).catch(() => {});
         markOrderIdPushed(ord.id);
       }
@@ -2184,6 +2265,94 @@ export default function App() {
       setIsSyncingCloud(false);
     }
   }, []);
+
+  const refreshOrdersFromCloud = useCallback(async () => {
+    if (!isAdmin || !isCloudConnectedRef.current || isRefreshingCloudOrdersRef.current) {
+      return;
+    }
+    isRefreshingCloudOrdersRef.current = true;
+    try {
+      const [cloudOrders, cloudUsers, cloudVerifiedPayments] = await Promise.all([
+        fetchStoreOrdersFromServer().catch(() => null),
+        fetchStoreUsersFromServer().catch(() => null),
+        fetchVerifiedPaymentsFromServer().catch(() => null),
+      ]);
+
+      if (cloudOrders) {
+        syncEpochRef.current += 1;
+        const deletedIds = loadDeletedOrderIds();
+        const seenCloudIds = new Set<string>();
+        const byId = new Map<string, OrderRecord>();
+        for (const co of cloudOrders) {
+          if (deletedIds.has(co.id) || inFlightDeletedOrderIdsRef.current.has(co.id)) {
+            void removeStoreOrder(co.id).catch(() => {});
+            void removePublicFeedItem(co.id).catch(() => {});
+            continue;
+          }
+          seenCloudIds.add(co.id);
+          byId.set(co.id, co);
+          markOrderIdPushed(co.id);
+        }
+        cloudOrderIdsRef.current = seenCloudIds;
+        for (const lo of ordersRef.current) {
+          if (deletedIds.has(lo.id) || inFlightDeletedOrderIdsRef.current.has(lo.id)) {
+            continue;
+          }
+          if (inFlightOrderIdsRef.current.has(lo.id) || !byId.has(lo.id)) {
+            byId.set(lo.id, lo);
+          }
+        }
+        const mergedOrders = deduplicateSupersededWaitingOrders(
+          Array.from(byId.values()).sort(
+            (a, b) =>
+              new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          ),
+          true
+        );
+        setOrders(mergedOrders);
+        saveOrders(mergedOrders);
+      }
+
+      if (cloudUsers) {
+        const byEmail = new Map<string, RegisteredUser>();
+        for (const cu of cloudUsers) {
+          const key = cu.email.trim().toLowerCase();
+          if (!key) continue;
+          byEmail.set(key, cu);
+        }
+        for (const lu of usersRef.current) {
+          const key = lu.email.trim().toLowerCase();
+          if (!key) continue;
+          const existing = byEmail.get(key);
+          byEmail.set(
+            key,
+            existing ? mergeRegisteredUserRecords(existing, lu) : { ...lu, password: '' }
+          );
+        }
+        const mergedUsers = Array.from(byEmail.values()).sort(
+          (a, b) =>
+            new Date(b.lastSignedInAt || b.createdAt).getTime() -
+            new Date(a.lastSignedInAt || a.createdAt).getTime()
+        );
+        if (mergedUsers.length > 0) {
+          setUsers(mergedUsers);
+          saveUsers(mergedUsers);
+        }
+      }
+
+      if (cloudVerifiedPayments) {
+        setVerifiedPayments((prev) =>
+          mergeVerifiedPaymentLists(
+            cloudVerifiedPayments,
+            prev,
+            inFlightDeletedPaymentIdsRef.current
+          )
+        );
+      }
+    } finally {
+      isRefreshingCloudOrdersRef.current = false;
+    }
+  }, [isAdmin]);
 
   useEffect(() => {
     let active = true;
@@ -2386,9 +2555,12 @@ export default function App() {
             byId.set(lo.id, lo);
           }
         }
-        const merged = Array.from(byId.values()).sort(
-          (a, b) =>
-            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        const merged = deduplicateSupersededWaitingOrders(
+          Array.from(byId.values()).sort(
+            (a, b) =>
+              new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          ),
+          true
         );
         setOrders(merged);
         saveOrders(merged);
@@ -2461,13 +2633,27 @@ export default function App() {
       }
     );
 
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshOrdersFromCloud();
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    const cloudRefreshPoll = window.setInterval(() => {
+      void refreshOrdersFromCloud();
+    }, 12000);
+
     return () => {
       unsubOrders();
       unsubSecurityLogs();
       unsubUsers();
       unsubVerifiedPayments();
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.clearInterval(cloudRefreshPoll);
     };
-  }, [isAdmin, isCloudConnected, syncAllToFirestore]);
+  }, [isAdmin, isCloudConnected, syncAllToFirestore, refreshOrdersFromCloud]);
 
   // Automatic Admin cross-device reconciliation: match Pending orders with Cloud/SMS verified payments
   useEffect(() => {
@@ -2805,7 +2991,7 @@ export default function App() {
         typeof error === 'object' && error !== null && 'code' in error
           ? String((error as { code?: unknown }).code || '')
           : '';
-      if (code === 'auth/popup-blocked') {
+      if (code === 'auth/redirect-initiated' || code === 'auth/popup-blocked') {
         return; // Redirect flow automatically triggered
       }
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
@@ -2886,16 +3072,10 @@ export default function App() {
     setSession(nextSession);
     saveSession(nextSession);
     setAuthNotice(null);
-    if (
-      isCloudConnectedRef.current ||
-      (firebaseUserRef.current?.emailVerified &&
-        firebaseUserRef.current.email?.toLowerCase() === cleanUser.email.toLowerCase())
-    ) {
-      void upsertStoreUser(cleanUser, {
-        authMethod: cleanUser.authMethod || 'google',
-        isAdminMode: isCloudConnectedRef.current,
-      }).catch(() => {});
-    }
+    void upsertStoreUser(cleanUser, {
+      authMethod: cleanUser.authMethod || 'email',
+      isAdminMode: isCloudConnectedRef.current,
+    }).catch(() => {});
     void syncFromServer();
     if (pendingCheckoutAfterAuth || openCheckoutAfter) {
       setPendingCheckoutAfterAuth(false);
@@ -2908,6 +3088,7 @@ export default function App() {
     const stampedNewUser: RegisteredUser = {
       ...newUser,
       password: '',
+      authMethod: newUser.authMethod || 'email',
       updatedAtMs: Date.now(),
     };
     adminTokenRef.current = null;
@@ -2931,6 +3112,10 @@ export default function App() {
     setSession(nextSession);
     saveSession(nextSession);
     setAuthNotice(null);
+    void upsertStoreUser(stampedNewUser, {
+      authMethod: stampedNewUser.authMethod || 'email',
+      isAdminMode: isCloudConnectedRef.current,
+    }).catch(() => {});
     void syncFromServer();
     if (pendingCheckoutAfterAuth) {
       setPendingCheckoutAfterAuth(false);
@@ -3765,18 +3950,10 @@ export default function App() {
             priceBdt: pkg.priceBdt,
           }),
         }).catch(() => {});
-        const canWriteCloudOrder =
-          isCloudConnectedRef.current ||
-          Boolean(
-            firebaseUserRef.current?.emailVerified &&
-              firebaseUserRef.current.email?.toLowerCase() === userEmail.toLowerCase()
-          );
-        if (canWriteCloudOrder) {
-          void upsertStoreOrder(updatedWaiting, {
-            isAdminMode: isCloudConnectedRef.current,
-            mode: 'update',
-          }).catch(() => {});
-        }
+        void upsertStoreOrder(updatedWaiting, {
+          isAdminMode: isCloudConnectedRef.current,
+          mode: 'update',
+        }).catch(() => {});
       }
     }
 
@@ -4158,31 +4335,39 @@ export default function App() {
         flagMessage: submitData.flagMessage,
       });
 
-      const canWriteCloudOrder =
+      const writeMode: 'create' | 'update' =
+        existingWaiting && savedOrder.id === existingWaiting.id
+          ? 'update'
+          : 'create';
+      try {
+        const cloudDocId = await upsertStoreOrder(savedOrder, {
+          isAdminMode: isCloudConnectedRef.current,
+          mode: writeMode,
+        });
+        dequeuePendingCloudOrder(savedOrder.id);
+        if (cloudDocId) markOrderIdPushed(cloudDocId);
+      } catch (err) {
+        console.warn('Cloud order write warning:', err);
+        enqueuePendingCloudOrder(savedOrder);
+      }
+
+      if (
+        isCloudConnectedRef.current &&
+        (savedOrder.status === 'Pending' ||
+          savedOrder.status === 'Approved' ||
+          savedOrder.status === 'Completed')
+      ) {
+        void upsertPublicFeedItem(savedOrder).catch(() => {});
+      }
+
+      const hasVerifiedFirebaseOwner =
         isCloudConnectedRef.current ||
         Boolean(
           firebaseUserRef.current?.emailVerified &&
-            firebaseUserRef.current.email?.toLowerCase() === savedOrder.userEmail.toLowerCase()
+            firebaseUserRef.current.email?.toLowerCase() ===
+              savedOrder.userEmail.toLowerCase()
         );
-      if (canWriteCloudOrder) {
-        const writeMode: 'create' | 'update' =
-          existingWaiting && savedOrder.id === existingWaiting.id
-            ? 'update'
-            : 'create';
-        await upsertStoreOrder(savedOrder, {
-          isAdminMode: isCloudConnectedRef.current,
-          mode: writeMode,
-        }).catch((err) => {
-          console.warn('Cloud order write warning:', err);
-        });
-        if (
-          isCloudConnectedRef.current &&
-          (savedOrder.status === 'Pending' ||
-            savedOrder.status === 'Approved' ||
-            savedOrder.status === 'Completed')
-        ) {
-          void upsertPublicFeedItem(savedOrder).catch(() => {});
-        }
+      if (hasVerifiedFirebaseOwner) {
         const normMethod: 'Nagad' | 'Rocket' | 'bKash' =
           methodLabel.toLowerCase().includes('rocket')
             ? 'Rocket'
@@ -4221,8 +4406,16 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#0A090F] text-zinc-100 flex flex-col">
-      {/* Top Bar Contract */}
+    <div
+      className={
+        isAdmin
+          ? 'min-h-screen bg-[#08060A] text-zinc-100 flex flex-col admin-obsidian-shell'
+          : 'min-h-screen bg-[#0A090F] text-zinc-100 flex flex-col'
+      }
+    >
+      {/* Top Bar Contract (Customer Storefront Only) */}
+      {!isAdmin && (
+        <>
       <header className="sticky top-0 z-40 bg-[#0A090F]/85 backdrop-blur-md border-b border-white/[0.06]">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3 sm:gap-8">
           <a
@@ -4428,10 +4621,13 @@ export default function App() {
           )}
         </div>
       </nav>
+        </>
+      )}
 
       <main id="top" className="flex-1">
         {/* LIVE CUSTOMER ORDER CONFIRMATION BANNER */}
-        {session?.role === 'user' &&
+        {!isAdmin &&
+          session?.role === 'user' &&
           latestConfirmedOrder &&
           confirmedBannerKey !== dismissedConfirmBannerKey && (
             <div className="bg-emerald-500/10 border-b border-emerald-500/30">
@@ -4472,7 +4668,7 @@ export default function App() {
 
         {/* ADMIN CONTROL PANEL */}
         {isAdmin && (
-          <Suspense fallback={null}>
+          <Suspense fallback={<div className="min-h-screen bg-[#08060A]" />}>
             <AdminDashboard
               packages={packages}
               orders={orders}
@@ -4501,15 +4697,16 @@ export default function App() {
               onDeleteVerifiedPayment={(id) => void handleDeleteVerifiedPayment(id)}
               onRefreshOrders={() => {
                 void syncFromServer();
-                if (isCloudConnected) void syncAllToFirestore();
+                if (isCloudConnectedRef.current) void refreshOrdersFromCloud();
               }}
               onSaveGroupSettings={handleSaveGroupSettings}
             />
           </Suspense>
         )}
 
-        {/* MARKETPLACE VIEW OR STOREFRONT */}
-        {currentView === 'marketplace' ? (
+        {/* MARKETPLACE VIEW OR STOREFRONT (Hidden when Admin is signed in) */}
+        {!isAdmin &&
+          (currentView === 'marketplace' ? (
           <div className="max-w-6xl mx-auto px-4 sm:px-6 py-10 space-y-8 animate-in fade-in duration-200">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-white/10 pb-6">
               <div>
@@ -5264,10 +5461,11 @@ export default function App() {
           </div>
         </section>
           </div>
-        )}
+        ))}
       </main>
 
       {/* Footer */}
+      {!isAdmin && (
       <footer className="border-t border-white/[0.06] py-10 bg-[#0A090F]">
         <div className="max-w-6xl mx-auto px-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-xs text-zinc-500">
           <div className="flex flex-wrap items-center gap-2.5">
@@ -5301,9 +5499,10 @@ export default function App() {
           </div>
         </div>
       </footer>
+      )}
 
       {/* Checkout & Real-Time API Verification Modal */}
-      {isCheckoutModalOpen && (
+      {!isAdmin && isCheckoutModalOpen && (
         <Suspense fallback={null}>
           <VerificationModal
             isOpen={isCheckoutModalOpen}
@@ -5376,7 +5575,7 @@ export default function App() {
       )}
 
       {/* User Profile & Personal Order History Modal */}
-      {isProfileModalOpen && (
+      {!isAdmin && isProfileModalOpen && (
         <Suspense fallback={null}>
           <ProfileModal
             isOpen={isProfileModalOpen}
@@ -5391,7 +5590,7 @@ export default function App() {
       )}
 
       {/* Robux Out of Stock Popup */}
-      {outOfStockAlert && (
+      {!isAdmin && outOfStockAlert && (
         <div
           role="dialog"
           aria-modal="true"
@@ -5454,6 +5653,7 @@ export default function App() {
       )}
 
       {/* Need Help? Floating Button & Support Popup */}
+      {!isAdmin && (
       <div className="fixed bottom-6 left-6 z-40">
         {isHelpMenuOpen && (
           <div className="absolute bottom-16 left-0 w-64 rounded-2xl bg-[#17131D] border border-white/15 p-3.5 shadow-2xl space-y-2.5 animate-in fade-in slide-in-from-bottom-2 duration-200">
@@ -5509,6 +5709,7 @@ export default function App() {
           <span>Need Help?</span>
         </button>
       </div>
+      )}
     </div>
   );
 }

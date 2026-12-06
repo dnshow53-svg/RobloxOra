@@ -13,6 +13,7 @@ import {
   Loader2,
   LogOut,
   Mail,
+  MoreVertical,
   Package,
   PackagePlus,
   Pencil,
@@ -246,6 +247,8 @@ export function AdminDashboard({
   onSaveGroupSettings,
 }: AdminDashboardProps) {
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+  const [isMobileDrawerOpen, setIsMobileDrawerOpen] = useState(false);
+  const [isDesktopSidebarOpen, setIsDesktopSidebarOpen] = useState(true);
   const [watchlistFilter, setWatchlistFilter] = useState<'All' | 'Waiting' | 'Pending' | 'Approved'>('All');
   const [revenueWindow, setRevenueWindow] = useState<RevenueWindow>('All');
   const [chartRange, setChartRange] = useState<ChartRange>('1Y');
@@ -1109,8 +1112,33 @@ export function AdminDashboard({
     setRevenueWindow(next);
   };
 
+  const activeNavItem = navItems.find((item) => item.id === activeTab) || navItems[0];
+
+  const handleToggleLeftMenu = () => {
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setIsMobileDrawerOpen((prev) => !prev);
+    } else {
+      setIsDesktopSidebarOpen((prev) => !prev);
+    }
+  };
+
+  useEffect(() => {
+    if (!isMobileDrawerOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsMobileDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [isMobileDrawerOpen]);
+
   const handleSwitchTab = (tab: AdminTab) => {
     setActiveTab(tab);
+    setIsMobileDrawerOpen(false);
     if (tab === 'orders' || tab === 'payments' || tab === 'users') {
       onRefreshOrders();
     }
@@ -1130,235 +1158,240 @@ export function AdminDashboard({
   return (
     <section
       id="admin-dashboard"
-      className="admin-obsidian-shell py-8 sm:py-10 bg-[#08060A] border-b border-white/[0.08]"
+      className="admin-obsidian-shell min-h-screen py-4 sm:py-8 bg-[#08060A]"
       aria-labelledby="admin-heading"
     >
-      <div className="max-w-[1380px] mx-auto px-4 sm:px-6">
-        {/* Outer Polished Glass/Obsidian Shell matching Reference UI */}
+      <div className="max-w-[1380px] mx-auto px-3 sm:px-6">
+        {/* Outer Polished Glass/Obsidian Shell */}
         <div
-          className="rounded-[24px] bg-[#0B090D] border border-white/[0.12] shadow-[0_30px_90px_rgba(0,0,0,0.75)] overflow-hidden flex flex-col lg:flex-row min-h-[760px]"
+          className="rounded-[24px] bg-[#0B090D] border border-white/[0.12] shadow-[0_30px_90px_rgba(0,0,0,0.75)] overflow-hidden flex flex-col min-h-[760px]"
           style={{
             backgroundImage:
               'radial-gradient(circle at 88% 12%, rgba(168,125,156,0.10), transparent 36%), radial-gradient(circle at 18% 92%, rgba(168,125,156,0.06), transparent 40%)',
           }}
         >
-          {/* Left Navigation Sidebar */}
-          <aside className="lg:w-[238px] shrink-0 bg-[#09070B]/95 border-b lg:border-b-0 lg:border-r border-white/[0.08] p-5 flex flex-col justify-between gap-6">
-            <div className="space-y-7">
-              {/* Brand Mark */}
-              <div className="flex items-center justify-between gap-2 px-2">
-                <div className="flex items-center gap-2.5">
-                  <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#231B24] border border-[#C9A7BF]/30 text-[#E6D4E0]">
-                    <RobuxMark className="w-4 h-4" />
-                  </div>
-                  <span className="font-display text-base font-semibold tracking-tight text-zinc-100 whitespace-nowrap">
-                    RobuxOra
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={onSignOut}
-                  className="lg:hidden inline-flex items-center gap-1 rounded-full border border-red-500/35 bg-red-500/10 px-3 py-1 text-[11px] font-semibold text-red-300"
-                >
-                  <LogOut className="w-3 h-3" aria-hidden="true" />
-                  Sign Out
-                </button>
-              </div>
+          {/* Compact Top Bar with Top-Left Three-Dot Menu Button */}
+          <header className="bg-[#09070B]/95 border-b border-white/[0.08] px-4 sm:px-6 py-3.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={handleToggleLeftMenu}
+                aria-label="Toggle admin menu"
+                aria-expanded={isMobileDrawerOpen || isDesktopSidebarOpen}
+                title="Menu Options"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[#16121C] border border-white/[0.14] text-zinc-100 hover:border-[#C9A7BF]/55 hover:bg-[#1F1827] transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C9A7BF]"
+              >
+                <MoreVertical className="w-5 h-5" aria-hidden="true" />
+              </button>
 
-              {/* Primary Sidebar Nav */}
-              <nav aria-label="Admin sections" className="flex lg:flex-col gap-1.5 overflow-x-auto pb-1 lg:pb-0">
-                {navItems.map((item) => {
-                  const Icon = item.icon;
-                  const isActive = activeTab === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => handleSwitchTab(item.id)}
-                      className={`flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
-                        isActive
-                          ? 'text-white border border-[#C9A7BF]/25 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
-                          : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04] border border-transparent'
-                      }`}
-                      style={
-                        isActive
-                          ? {
-                              background:
-                                'linear-gradient(90deg, rgba(168,125,156,0.34) 0%, rgba(168,125,156,0.08) 72%, rgba(20,16,24,0.2) 100%)',
-                            }
-                          : undefined
-                      }
-                    >
-                      <span className="inline-flex items-center gap-3">
-                        <Icon
-                          className={`w-4 h-4 shrink-0 ${
-                            isActive ? 'text-[#E6C7DC]' : 'text-zinc-400'
-                          }`}
-                          aria-hidden="true"
-                        />
-                        <span>{item.label}</span>
-                      </span>
-                      <span className="inline-flex items-center gap-2">
-                        {typeof item.alertCount === 'number' && item.alertCount > 0 && (
-                          <span
-                            title={`${item.alertCount} security alert(s)`}
-                            className="inline-flex items-center rounded-full bg-red-500/20 border border-red-500/40 px-1.5 py-0.5 text-[10px] font-semibold text-red-300 tabular-nums"
-                          >
-                            ! {item.alertCount}
-                          </span>
-                        )}
-                        {typeof item.count === 'number' && (
-                          <span
-                            className={`font-mono text-[11px] tabular-nums ${
-                              isActive ? 'text-[#E6C7DC]' : 'text-zinc-500'
-                            }`}
-                          >
-                            {item.count}
-                          </span>
-                        )}
-                      </span>
-                    </button>
-                  );
-                })}
-              </nav>
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#231B24] border border-[#C9A7BF]/30 text-[#E6D4E0] shrink-0">
+                  <RobuxMark className="w-4 h-4" />
+                </div>
+                <div className="min-w-0 leading-tight">
+                  <div className="flex items-center gap-2">
+                    <span className="font-display text-sm sm:text-base font-semibold tracking-tight text-zinc-100 whitespace-nowrap">
+                      RobuxOra
+                    </span>
+                    <span className="text-zinc-600 hidden sm:inline">/</span>
+                    <span className="text-xs font-medium text-[#E6C7DC] truncate hidden sm:inline">
+                      {activeNavItem.label}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-zinc-400 truncate sm:hidden">
+                    {activeNavItem.label}
+                  </div>
+                </div>
+              </div>
             </div>
 
-            {/* Bottom Sidebar Actions (Settings + Sign Out) */}
-            <div className="hidden lg:flex flex-col gap-1.5 pt-4 border-t border-white/[0.07]">
+            {/* Right Quick Actions & Admin Profile */}
+            <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  onRefreshOrders();
+                  if (!isCloudConnected) {
+                    setOrderWarningLocalOnly(true);
+                    setOrderNotice(
+                      'Synced this server only — click Connect Cloud Database below so customer orders from other phones appear here.'
+                    );
+                  } else {
+                    setOrderWarningLocalOnly(false);
+                    setOrderNotice('Orders synced with live Cloud Database & server.');
+                  }
+                }}
+                title="Sync Orders & Store"
+                aria-label="Sync orders and store"
+                className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-full bg-[#131017] border border-white/[0.09] text-zinc-300 hover:text-white hover:border-[#C9A7BF]/40 transition-colors shrink-0"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 ${isSyncingCloud ? 'animate-spin text-[#C9A7BF]' : ''}`}
+                  aria-hidden="true"
+                />
+              </button>
               <button
                 type="button"
                 onClick={() => handleSwitchTab('group')}
-                className={`flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-xs font-medium transition-colors ${
-                  activeTab === 'group'
-                    ? 'text-white bg-white/[0.06]'
-                    : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'
-                }`}
+                title="Group & Stock Settings"
+                aria-label="Open group and stock settings"
+                className="hidden sm:flex h-10 w-10 items-center justify-center rounded-full bg-[#131017] border border-white/[0.09] text-zinc-300 hover:text-white hover:border-[#C9A7BF]/40 transition-colors shrink-0"
               >
-                <Settings className="w-4 h-4 text-zinc-400" aria-hidden="true" />
-                <span>Settings</span>
+                <Settings className="w-4 h-4" aria-hidden="true" />
               </button>
-              <button
-                type="button"
-                onClick={onSignOut}
-                className="flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-xs font-medium text-red-300/90 hover:text-red-200 hover:bg-red-500/10 transition-colors"
-              >
-                <LogOut className="w-4 h-4" aria-hidden="true" />
-                <span>Sign Out</span>
-              </button>
-            </div>
-          </aside>
 
-          {/* Main Dashboard Canvas */}
-          <div className="flex-1 min-w-0 p-5 sm:p-7 space-y-6">
-            {/* Top Welcome Header Row */}
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-              <div>
-                <h2
-                  id="admin-heading"
-                  className="font-display text-2xl sm:text-[26px] font-semibold tracking-tight text-zinc-100"
-                >
-                  Welcome, <span className="text-[#C9A7BF]">Admin</span>
-                </h2>
-                <p className="text-xs text-zinc-400 mt-0.5">
-                  Here&apos;s your RobuxOra storefront, order hold &amp; payout overview
-                </p>
-              </div>
-
-              {/* Right Quick Actions & Admin Profile */}
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onRefreshOrders();
-                    setOrderNotice('Orders synced with server.');
-                  }}
-                  title="Sync Orders & Store"
-                  aria-label="Sync orders and store"
-                  className="flex h-10 w-10 items-center justify-center rounded-full bg-[#131017] border border-white/[0.09] text-zinc-300 hover:text-white hover:border-[#C9A7BF]/40 transition-colors"
-                >
-                  <RefreshCw
-                    className={`w-4 h-4 ${isSyncingCloud ? 'animate-spin text-[#C9A7BF]' : ''}`}
-                    aria-hidden="true"
-                  />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSwitchTab('group')}
-                  title="Group & Stock Settings"
-                  aria-label="Open group and stock settings"
-                  className="flex h-10 w-10 items-center justify-center rounded-full bg-[#131017] border border-white/[0.09] text-zinc-300 hover:text-white hover:border-[#C9A7BF]/40 transition-colors"
-                >
-                  <Settings className="w-4 h-4" aria-hidden="true" />
-                </button>
-
-                <div className="flex items-center gap-2.5 pl-1">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-[#B88FA8]/40 to-[#2B212D] border border-[#C9A7BF]/40 text-zinc-100 shrink-0">
-                    <Shield className="w-4 h-4 text-[#E6C7DC]" aria-hidden="true" />
+              <div className="hidden md:flex items-center gap-2.5 pl-1 pr-2">
+                <div className="flex h-9 w-9 items-center justify-center rounded-full bg-gradient-to-br from-[#B88FA8]/40 to-[#2B212D] border border-[#C9A7BF]/40 text-zinc-100 shrink-0">
+                  <Shield className="w-4 h-4 text-[#E6C7DC]" aria-hidden="true" />
+                </div>
+                <div className="min-w-0 leading-tight">
+                  <div className="text-xs font-semibold text-zinc-100 truncate">
+                    Store Admin
                   </div>
-                  <div className="min-w-0 leading-tight">
-                    <div className="text-xs font-semibold text-zinc-100 truncate">
-                      Store Admin
-                    </div>
-                    <div className="text-[11px] text-zinc-400 truncate">
-                      {connectedCloudEmail || adminEmail || 'Store Owner'}
-                    </div>
+                  <div className="text-[11px] text-zinc-400 truncate max-w-[140px]">
+                    {connectedCloudEmail || adminEmail || 'Store Owner'}
                   </div>
                 </div>
               </div>
-            </div>
 
-            {/* Sub-Nav Segmented Pills + Live Search Row */}
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-              <div className="inline-flex flex-wrap items-center gap-1 rounded-full bg-[#09070B] border border-white/[0.09] p-1 self-start">
-                {(
-                  [
-                    { id: 'overview', label: 'Overview' },
-                    { id: 'packages', label: `Packages (${packages.length})` },
-                    { id: 'orders', label: `Orders (${orders.length})` },
-                    { id: 'users', label: `Users (${customerDirectoryStats.total})` },
-                    { id: 'payments', label: `Inbox (${verifiedPayments.length})` },
-                    { id: 'group', label: 'Settings' },
-                  ] as const
-                ).map((pill) => {
-                  const isActive = activeTab === pill.id;
-                  return (
-                    <button
-                      key={pill.id}
-                      type="button"
-                      onClick={() => handleSwitchTab(pill.id)}
-                      className={`rounded-full px-4 py-1.5 text-xs font-medium transition-all whitespace-nowrap ${
-                        isActive
-                          ? 'bg-[#2C212C] text-white border border-[#C9A7BF]/35 shadow-[0_0_20px_rgba(184,143,168,0.22)]'
-                          : 'text-zinc-400 hover:text-zinc-100 border border-transparent'
-                      }`}
-                    >
-                      {pill.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleSwitchTab('orders');
-                }}
-                className="relative w-full md:w-72"
+              <button
+                type="button"
+                onClick={onSignOut}
+                className="inline-flex h-9 items-center gap-1.5 rounded-full border border-red-500/35 bg-red-500/10 px-3 sm:px-3.5 text-xs font-semibold text-red-300 hover:bg-red-500/20 transition-colors whitespace-nowrap shrink-0"
               >
-                <Search
-                  className="w-3.5 h-3.5 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                  aria-hidden="true"
-                />
-                <input
-                  type="text"
-                  value={orderSearch}
-                  onChange={(e) => setOrderSearch(e.target.value)}
-                  placeholder="Search orders, TrxID, Roblox..."
-                  aria-label="Search customer orders across dashboard"
-                  className="w-full min-h-[38px] rounded-full bg-[#131017] border border-white/[0.09] pl-9 pr-4 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#C9A7BF]"
-                />
-              </form>
+                <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Sign Out</span>
+              </button>
             </div>
+          </header>
+
+          {/* Body: Left Sidebar (Desktop) + Main Dashboard Canvas */}
+          <div className="flex-1 flex flex-col lg:flex-row min-w-0">
+            {/* Desktop Collapsible Left Sidebar */}
+            {isDesktopSidebarOpen && (
+              <aside
+                aria-label="Admin left navigation"
+                className="hidden lg:flex lg:w-[238px] shrink-0 bg-[#09070B]/95 border-r border-white/[0.08] p-4 flex-col justify-between gap-6"
+              >
+                <nav aria-label="Admin sections" className="flex flex-col gap-1.5">
+                  {navItems.map((item) => {
+                    const Icon = item.icon;
+                    const isActive = activeTab === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleSwitchTab(item.id)}
+                        className={`flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
+                          isActive
+                            ? 'text-white border border-[#C9A7BF]/25 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
+                            : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04] border border-transparent'
+                        }`}
+                        style={
+                          isActive
+                            ? {
+                                background:
+                                  'linear-gradient(90deg, rgba(168,125,156,0.34) 0%, rgba(168,125,156,0.08) 72%, rgba(20,16,24,0.2) 100%)',
+                              }
+                            : undefined
+                        }
+                      >
+                        <span className="inline-flex items-center gap-3">
+                          <Icon
+                            className={`w-4 h-4 shrink-0 ${
+                              isActive ? 'text-[#E6C7DC]' : 'text-zinc-400'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span>{item.label}</span>
+                        </span>
+                        <span className="inline-flex items-center gap-2">
+                          {typeof item.alertCount === 'number' && item.alertCount > 0 && (
+                            <span
+                              title={`${item.alertCount} security alert(s)`}
+                              className="inline-flex items-center rounded-full bg-red-500/20 border border-red-500/40 px-1.5 py-0.5 text-[10px] font-semibold text-red-300 tabular-nums"
+                            >
+                              ! {item.alertCount}
+                            </span>
+                          )}
+                          {typeof item.count === 'number' && (
+                            <span
+                              className={`font-mono text-[11px] tabular-nums ${
+                                isActive ? 'text-[#E6C7DC]' : 'text-zinc-500'
+                              }`}
+                            >
+                              {item.count}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </nav>
+
+                {/* Bottom Sidebar Actions (Settings + Sign Out) */}
+                <div className="flex flex-col gap-1.5 pt-4 border-t border-white/[0.07]">
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchTab('group')}
+                    className={`flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-xs font-medium transition-colors ${
+                      activeTab === 'group'
+                        ? 'text-white bg-white/[0.06]'
+                        : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'
+                    }`}
+                  >
+                    <Settings className="w-4 h-4 text-zinc-400" aria-hidden="true" />
+                    <span>Settings</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onSignOut}
+                    className="flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-xs font-medium text-red-300/90 hover:text-red-200 hover:bg-red-500/10 transition-colors"
+                  >
+                    <LogOut className="w-4 h-4" aria-hidden="true" />
+                    <span>Sign Out</span>
+                  </button>
+                </div>
+              </aside>
+            )}
+
+            {/* Main Dashboard Canvas */}
+            <div className="flex-1 min-w-0 p-4 sm:p-7 space-y-6">
+              {/* Top Welcome + Order Search Row (Top horizontal menus removed — all menus live on left) */}
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div>
+                  <h2
+                    id="admin-heading"
+                    className="font-display text-2xl sm:text-[26px] font-semibold tracking-tight text-zinc-100"
+                  >
+                    Welcome, <span className="text-[#C9A7BF]">Admin</span>
+                  </h2>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Here&apos;s your RobuxOra storefront, order hold &amp; payout overview
+                  </p>
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleSwitchTab('orders');
+                  }}
+                  className="relative w-full md:w-72"
+                >
+                  <Search
+                    className="w-3.5 h-3.5 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={orderSearch}
+                    onChange={(e) => setOrderSearch(e.target.value)}
+                    placeholder="Search orders, TrxID, Roblox..."
+                    aria-label="Search customer orders across dashboard"
+                    className="w-full min-h-[38px] rounded-full bg-[#131017] border border-white/[0.09] pl-9 pr-4 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#C9A7BF]"
+                  />
+                </form>
+              </div>
 
             {/* Cloud Sync Status Strip */}
             <div className="space-y-2.5">
@@ -2341,7 +2374,15 @@ export function AdminDashboard({
                     type="button"
                     onClick={() => {
                       onRefreshOrders();
-                      setOrderNotice('Orders synced with server.');
+                      if (!isCloudConnected) {
+                        setOrderWarningLocalOnly(true);
+                        setOrderNotice(
+                          'Synced this server only — click Connect Cloud Database above so customer orders from other phones appear here.'
+                        );
+                      } else {
+                        setOrderWarningLocalOnly(false);
+                        setOrderNotice('Orders synced with live Cloud Database & server.');
+                      }
                     }}
                     className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-full bg-white/[0.06] border border-white/10 px-4 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/10 transition-colors self-start sm:self-auto"
                   >
@@ -4146,9 +4187,129 @@ export function AdminDashboard({
                 </form>
               </div>
             )}
+            </div>
           </div>
         </div>
       </div>
+
+      {/* Left-Side Navigation Slide-Over Drawer (Mobile / Tablet when clicking top-left 3-dot button) */}
+      {isMobileDrawerOpen && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden flex"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Admin navigation menu"
+        >
+          <div
+            onClick={() => setIsMobileDrawerOpen(false)}
+            className="fixed inset-0 bg-black/75 backdrop-blur-sm"
+          />
+          <aside className="relative z-10 w-[276px] max-w-[82vw] h-full bg-[#09070B] border-r border-white/[0.12] p-5 flex flex-col justify-between gap-6 shadow-[24px_0_60px_rgba(0,0,0,0.85)] overflow-y-auto">
+            <div className="space-y-6">
+              <div className="flex items-center justify-between gap-2 pb-4 border-b border-white/[0.08]">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#231B24] border border-[#C9A7BF]/30 text-[#E6D4E0]">
+                    <RobuxMark className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="font-display text-sm font-semibold text-zinc-100">
+                      RobuxOra
+                    </div>
+                    <div className="text-[11px] text-zinc-400">Admin Navigation</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsMobileDrawerOpen(false)}
+                  aria-label="Close admin menu"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <nav aria-label="Mobile admin sections" className="flex flex-col gap-1.5">
+                {navItems.map((item) => {
+                  const Icon = item.icon;
+                  const isActive = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleSwitchTab(item.id)}
+                      className={`flex items-center justify-between gap-3 rounded-xl px-3.5 py-3 text-xs font-medium transition-all whitespace-nowrap ${
+                        isActive
+                          ? 'text-white border border-[#C9A7BF]/30 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
+                          : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04] border border-transparent'
+                      }`}
+                      style={
+                        isActive
+                          ? {
+                              background:
+                                'linear-gradient(90deg, rgba(168,125,156,0.34) 0%, rgba(168,125,156,0.08) 72%, rgba(20,16,24,0.2) 100%)',
+                            }
+                          : undefined
+                      }
+                    >
+                      <span className="inline-flex items-center gap-3">
+                        <Icon
+                          className={`w-4 h-4 shrink-0 ${
+                            isActive ? 'text-[#E6C7DC]' : 'text-zinc-400'
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <span>{item.label}</span>
+                      </span>
+                      <span className="inline-flex items-center gap-2">
+                        {typeof item.alertCount === 'number' && item.alertCount > 0 && (
+                          <span className="inline-flex items-center rounded-full bg-red-500/20 border border-red-500/40 px-1.5 py-0.5 text-[10px] font-semibold text-red-300 tabular-nums">
+                            ! {item.alertCount}
+                          </span>
+                        )}
+                        {typeof item.count === 'number' && (
+                          <span
+                            className={`font-mono text-[11px] tabular-nums ${
+                              isActive ? 'text-[#E6C7DC]' : 'text-zinc-500'
+                            }`}
+                          >
+                            {item.count}
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
+
+            <div className="flex flex-col gap-1.5 pt-4 border-t border-white/[0.08]">
+              <button
+                type="button"
+                onClick={() => handleSwitchTab('group')}
+                className={`flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-xs font-medium transition-colors ${
+                  activeTab === 'group'
+                    ? 'text-white bg-white/[0.06]'
+                    : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'
+                }`}
+              >
+                <Settings className="w-4 h-4 text-zinc-400" aria-hidden="true" />
+                <span>Settings</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsMobileDrawerOpen(false);
+                  onSignOut();
+                }}
+                className="flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-xs font-medium text-red-300 hover:text-red-200 hover:bg-red-500/10 transition-colors"
+              >
+                <LogOut className="w-4 h-4" aria-hidden="true" />
+                <span>Sign Out</span>
+              </button>
+            </div>
+          </aside>
+        </div>
+      )}
     </section>
   );
 }

@@ -204,7 +204,16 @@ export function loadOrders(): OrderRecord[] {
     priceBdt: Number(ord.priceBdt) || Math.round(Number(ord.priceUsd || 0) * 118),
     paymentMethod: ord.paymentMethod,
     transactionId: ord.transactionId,
+    ...(typeof ord.senderPhone === 'string' && ord.senderPhone
+      ? { senderPhone: ord.senderPhone }
+      : {}),
     paymentVerified: Boolean(ord.paymentVerified),
+    ...(typeof ord.paymentFlag === 'string' && ord.paymentFlag
+      ? { paymentFlag: ord.paymentFlag }
+      : {}),
+    ...(typeof ord.paymentFlagReason === 'string' && ord.paymentFlagReason
+      ? { paymentFlagReason: ord.paymentFlagReason }
+      : {}),
     status: normalizeOrderStatus(ord.status),
     verifiedAtMs: typeof ord.verifiedAtMs === 'number' ? ord.verifiedAtMs : undefined,
     unlockAtMs: typeof ord.unlockAtMs === 'number' ? ord.unlockAtMs : undefined,
@@ -412,3 +421,27 @@ export function markOrderIdsDeleted(orderIds: string[]): void {
     safeWrite(DELETED_ORDER_IDS_KEY, Array.from(set));
   }
 }
+
+const PENDING_CLOUD_ORDERS_KEY = 'robuxora_pending_cloud_orders_v1';
+
+export function loadPendingCloudOrders(): OrderRecord[] {
+  const arr = safeRead<OrderRecord[]>(PENDING_CLOUD_ORDERS_KEY, []);
+  if (!Array.isArray(arr)) return [];
+  return arr.filter((o) => o && typeof o.id === 'string' && typeof o.userEmail === 'string');
+}
+
+export function enqueuePendingCloudOrder(order: OrderRecord): void {
+  if (!order?.id) return;
+  const current = loadPendingCloudOrders().filter((o) => o.id !== order.id);
+  safeWrite(PENDING_CLOUD_ORDERS_KEY, [order, ...current].slice(0, 50));
+}
+
+export function dequeuePendingCloudOrder(orderId: string): void {
+  if (!orderId) return;
+  const current = loadPendingCloudOrders();
+  const filtered = current.filter((o) => o.id !== orderId);
+  if (filtered.length !== current.length) {
+    safeWrite(PENDING_CLOUD_ORDERS_KEY, filtered);
+  }
+}
+

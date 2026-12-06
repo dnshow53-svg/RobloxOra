@@ -1,10 +1,13 @@
 import { initializeApp } from 'firebase/app';
 import {
+  ConfirmationResult,
   GoogleAuthProvider,
+  RecaptchaVerifier,
   User,
   getAuth,
   getRedirectResult,
   onAuthStateChanged,
+  signInWithPhoneNumber,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -224,6 +227,51 @@ export async function signInCustomerWithGoogle(
     }
     consumeGoogleAuthIntent();
     throw error;
+  }
+}
+
+export async function verifyGoogleAccountForSignup(): Promise<{
+  user: User;
+  idToken: string;
+}> {
+  googleProvider.setCustomParameters({ prompt: 'select_account' });
+  const credential = await signInWithPopup(auth, googleProvider);
+  const idToken = await credential.user.getIdToken(true);
+  return { user: credential.user, idToken };
+}
+
+let activePhoneRecaptcha: RecaptchaVerifier | null = null;
+
+export function clearPhoneRecaptcha(): void {
+  if (activePhoneRecaptcha) {
+    try {
+      activePhoneRecaptcha.clear();
+    } catch {
+      // ignore cleanup error
+    }
+    activePhoneRecaptcha = null;
+  }
+}
+
+export async function sendPhoneSmsOtp(
+  e164Phone: string,
+  containerId: string
+): Promise<ConfirmationResult> {
+  clearPhoneRecaptcha();
+  const containerEl =
+    typeof document !== 'undefined' ? document.getElementById(containerId) : null;
+  if (containerEl) {
+    containerEl.innerHTML = '';
+  }
+  const verifier = new RecaptchaVerifier(auth, containerId, {
+    size: 'invisible',
+  });
+  activePhoneRecaptcha = verifier;
+  try {
+    return await signInWithPhoneNumber(auth, e164Phone, verifier);
+  } catch (err) {
+    clearPhoneRecaptcha();
+    throw err;
   }
 }
 
@@ -484,7 +532,11 @@ export async function signInAdminWithGoogle(forceSelect = false): Promise<User> 
       code === 'auth/operation-not-supported-in-this-environment'
     ) {
       await signInWithRedirect(auth, googleProvider);
-      throw error;
+      const redirectErr = new Error('Redirecting to Google Sign-In...') as Error & {
+        code?: string;
+      };
+      redirectErr.code = 'auth/redirect-initiated';
+      throw redirectErr;
     }
     consumeGoogleAuthIntent();
     throw error;
@@ -982,10 +1034,22 @@ export async function removePublicFeedItem(feedId: string): Promise<void> {
   }
 }
 
+function buildFreshPaidOrderDocId(baseId: string): string {
+  const suffix = `paid-${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 6)}`;
+  const normalizedBase =
+    baseId.startsWith('wait-') || baseId.startsWith('ord-')
+      ? baseId
+      : `ord-${baseId}`;
+  const maxBaseLen = Math.max(8, 128 - suffix.length - 1);
+  return sanitizeDocId(`${normalizedBase.slice(0, maxBaseLen)}-${suffix}`);
+}
+
 export async function upsertStoreOrder(
   order: OrderRecord,
   options?: { isAdminMode?: boolean; mode?: 'create' | 'update' }
-): Promise<void> {
+): Promise<string> {
   const isAdminMode = options?.isAdminMode ?? true;
   // Security rules restrict customer writes to Waiting / Pending / Cancelled with paymentVerified=false and paymentFlag=''
   const effectiveStatus: OrderRecord['status'] = !isAdminMode
@@ -1003,6 +1067,13 @@ export async function upsertStoreOrder(
       .toUpperCase()
       .replace(/[^A-Z0-9\-]/g, '')
       .slice(0, 32) || 'BM-0000';
+  const cleanUserEmail = String(order.userEmail || 'customer@gmail.com')
+    .trim()
+    .toLowerCase()
+    .slice(0, 160);
+  const rawCreatedAt = String(order.createdAt || '').trim().slice(0, 64);
+  const safeCreatedAtIso =
+    rawCreatedAt.length >= 10 ? rawCreatedAt : new Date().toISOString();
 
   const customerMutableFields = {
     packageId: String(order.packageId || '').slice(0, 128),
@@ -1026,10 +1097,7 @@ export async function upsertStoreOrder(
   const mutableFields = {
     ...customerMutableFields,
     orderNumber: safeOrderNum.length >= 4 ? safeOrderNum : 'BM-0000',
-    userEmail: String(order.userEmail || 'customer@gmail.com')
-      .trim()
-      .toLowerCase()
-      .slice(0, 160),
+    userEmail: cleanUserEmail.includes('@') ? cleanUserEmail : 'customer@gmail.com',
     userName: (String(order.userName || 'Customer').trim() || 'Customer').slice(
       0,
       120
@@ -1047,7 +1115,7 @@ export async function upsertStoreOrder(
     paymentFlagReason: isAdminMode
       ? String(order.paymentFlagReason || '').trim().slice(0, 300)
       : '',
-    confirmedAt: String(order.confirmedAt || '').trim().slice(0, 64),
+    confirmedAt: isAdminMode ? String(order.confirmedAt || '').trim().slice(0, 64) : '',
     verifiedAtMs: Math.max(0, Number(order.verifiedAtMs) || 0),
     unlockAtMs: Math.max(0, Number(order.unlockAtMs) || 0),
   };
@@ -1055,35 +1123,85 @@ export async function upsertStoreOrder(
   const createPayload = {
     id: safeId,
     ...mutableFields,
-    createdAtIso: String(order.createdAt || new Date().toISOString()).slice(0, 64),
+    createdAtIso: safeCreatedAtIso,
     createdAt: serverTimestamp(),
   };
 
+  const getFirestoreErrCode = (err: unknown): string =>
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+
   try {
     if (!isAdminMode) {
-      if (options?.mode === 'create') {
-        await setDoc(ref, createPayload);
-      } else {
-        try {
-          await updateDoc(ref, customerMutableFields);
-        } catch (err) {
-          const code =
-            typeof err === 'object' && err !== null && 'code' in err
-              ? String((err as { code?: unknown }).code || '')
-              : '';
-          const msg = err instanceof Error ? err.message : String(err);
-          if (
-            code === 'not-found' ||
-            msg.includes('No document to update') ||
-            msg.includes('not-found')
-          ) {
+      const hasVerifiedFirebaseOwner = Boolean(
+        auth.currentUser?.emailVerified &&
+          auth.currentUser.email?.toLowerCase() === cleanUserEmail
+      );
+
+      if (hasVerifiedFirebaseOwner) {
+        if (options?.mode === 'create') {
+          try {
             await setDoc(ref, createPayload);
-          } else {
+            return safeId;
+          } catch (err) {
+            const code = getFirestoreErrCode(err);
+            if (code === 'permission-denied' && effectiveStatus === 'Pending') {
+              const freshId = buildFreshPaidOrderDocId(safeId);
+              await setDoc(doc(db, 'storeOrders', freshId), {
+                ...createPayload,
+                id: freshId,
+              });
+              return freshId;
+            }
             throw err;
           }
         }
+
+        const existingSnap = await getDoc(ref).catch(() => null);
+        if (!existingSnap || !existingSnap.exists()) {
+          await setDoc(ref, createPayload);
+          return safeId;
+        }
+        const existingStatus = String(existingSnap.data()?.status || '');
+        if (existingStatus === 'Waiting') {
+          await updateDoc(ref, customerMutableFields);
+          return safeId;
+        }
+        if (effectiveStatus === 'Pending') {
+          const freshId = buildFreshPaidOrderDocId(safeId);
+          await setDoc(doc(db, 'storeOrders', freshId), {
+            ...createPayload,
+            id: freshId,
+          });
+          return freshId;
+        }
+        return safeId;
       }
-      return;
+
+      // Unauthenticated (Gmail + Password) customer path: rules permit schema-validated create only
+      if (effectiveStatus !== 'Waiting' && effectiveStatus !== 'Pending') {
+        return safeId;
+      }
+      try {
+        await setDoc(ref, createPayload);
+        return safeId;
+      } catch (err) {
+        const code = getFirestoreErrCode(err);
+        if (code === 'permission-denied') {
+          if (effectiveStatus === 'Pending') {
+            const freshId = buildFreshPaidOrderDocId(safeId);
+            await setDoc(doc(db, 'storeOrders', freshId), {
+              ...createPayload,
+              id: freshId,
+            });
+            return freshId;
+          }
+          // Waiting placeholder already exists in Cloud DB under this ID
+          return safeId;
+        }
+        throw err;
+      }
     }
 
     const snap = await getDoc(ref);
@@ -1092,6 +1210,7 @@ export async function upsertStoreOrder(
     } else {
       await updateDoc(ref, mutableFields);
     }
+    return safeId;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -1520,31 +1639,40 @@ export async function upsertStoreUser(
   options?: { authMethod?: 'google' | 'email'; isAdminMode?: boolean }
 ): Promise<void> {
   const cleanEmail = String(user.email || '').trim().toLowerCase().slice(0, 160);
-  if (!cleanEmail || cleanEmail.length < 3) return;
+  if (!cleanEmail || cleanEmail.length < 3 || !cleanEmail.includes('@')) return;
 
   const docId = getStoreUserDocId(cleanEmail);
   const path = `storeUsers/${docId}`;
   const ref = doc(db, 'storeUsers', docId);
   const isAdminMode = options?.isAdminMode ?? false;
+  const hasVerifiedFirebaseOwner = Boolean(
+    auth.currentUser?.emailVerified &&
+      auth.currentUser.email?.toLowerCase() === cleanEmail
+  );
 
   const cleanName = (
     String(user.name || '').trim() || cleanEmail.split('@')[0] || 'Customer'
   ).slice(0, 120);
   const cleanPhone = String(user.phone || '').trim().slice(0, 40);
   const rawAvatar = typeof user.avatar === 'string' ? user.avatar.trim() : '';
-  const cleanAvatar = rawAvatar.length <= 345000 ? rawAvatar : '';
+  const maxAvatarLen = !isAdminMode && !hasVerifiedFirebaseOwner ? 2048 : 345000;
+  const cleanAvatar = rawAvatar.length <= maxAvatarLen ? rawAvatar : '';
   const authMethod: 'google' | 'email' =
-    options?.authMethod ||
-    user.authMethod ||
-    (cleanPhone ? 'email' : 'google');
+    !isAdminMode && !hasVerifiedFirebaseOwner
+      ? 'email'
+      : options?.authMethod ||
+        user.authMethod ||
+        (cleanPhone ? 'email' : 'google');
+  const rawCreatedAt =
+    typeof user.createdAt === 'string' ? user.createdAt.trim().slice(0, 64) : '';
   const createdAtIso =
-    typeof user.createdAt === 'string' && user.createdAt.trim().length >= 10
-      ? user.createdAt.trim().slice(0, 64)
-      : new Date().toISOString();
-  const lastSignedInIso =
-    typeof user.lastSignedInAt === 'string' && user.lastSignedInAt.trim().length >= 10
+    rawCreatedAt.length >= 10 ? rawCreatedAt : new Date().toISOString();
+  const rawLastSignedIn =
+    typeof user.lastSignedInAt === 'string'
       ? user.lastSignedInAt.trim().slice(0, 64)
-      : new Date().toISOString();
+      : '';
+  const lastSignedInIso =
+    rawLastSignedIn.length >= 10 ? rawLastSignedIn : new Date().toISOString();
   const robloxInfo = extractRobloxStatusForStoreUser(user);
 
   const updateFields: Record<string, unknown> = {
@@ -1585,24 +1713,27 @@ export async function upsertStoreUser(
 
   try {
     if (!isAdminMode) {
-      try {
-        await updateDoc(ref, updateFields);
-      } catch (err) {
-        const code =
-          typeof err === 'object' && err !== null && 'code' in err
-            ? String((err as { code?: unknown }).code || '')
-            : '';
-        const msg = err instanceof Error ? err.message : String(err);
-        if (
-          code === 'not-found' ||
-          code === 'permission-denied' ||
-          msg.includes('No document to update') ||
-          msg.includes('not-found')
-        ) {
+      if (!hasVerifiedFirebaseOwner) {
+        try {
           await setDoc(ref, createPayload);
-        } else {
+        } catch (err) {
+          const code =
+            typeof err === 'object' && err !== null && 'code' in err
+              ? String((err as { code?: unknown }).code || '')
+              : '';
+          if (code === 'permission-denied') {
+            return;
+          }
           throw err;
         }
+        return;
+      }
+
+      const snap = await getDoc(ref).catch(() => null);
+      if (!snap || !snap.exists()) {
+        await setDoc(ref, createPayload);
+      } else {
+        await updateDoc(ref, updateFields);
       }
       return;
     }

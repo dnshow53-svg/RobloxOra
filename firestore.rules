@@ -661,10 +661,17 @@ service cloud.firestore {
     match /storeOrders/{orderId} {
       allow get: if isValidId(orderId) && (
         isAdmin() ||
-        (isSignedIn() && 'email' in request.auth.token && resource.data.userEmail.lower() == request.auth.token.email.lower())
+        (
+          isSignedIn() &&
+          'email' in request.auth.token &&
+          (
+            resource.data.userEmail == request.auth.token.email.lower() ||
+            resource.data.userEmail.lower() == request.auth.token.email.lower()
+          )
+        )
       );
       allow list: if isAdmin() || (
-        isSignedIn() && 'email' in request.auth.token && resource.data.userEmail.lower() == request.auth.token.email.lower()
+        isSignedIn() && 'email' in request.auth.token && resource.data.userEmail == request.auth.token.email.lower()
       );
 
       allow create: if isValidId(orderId)
@@ -680,6 +687,20 @@ service cloud.firestore {
             && incoming().status in ['Waiting', 'Pending']
             && (!('paymentVerified' in incoming()) || incoming().paymentVerified == false)
             && (!('paymentFlag' in incoming()) || incoming().paymentFlag == '')
+            && (!('paymentFlagReason' in incoming()) || incoming().paymentFlagReason == '')
+            && (!('confirmedAt' in incoming()) || incoming().confirmedAt == '')
+          ) ||
+          (
+            orderId.matches('^(wait|ord)-[a-zA-Z0-9_\\-]+$')
+            && incoming().userEmail.size() >= 5
+            && incoming().userEmail.size() <= 160
+            && incoming().userEmail.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+            && incoming().orderNumber.matches('^(BM|ORD)-[A-Z0-9\\-]+$')
+            && incoming().status in ['Waiting', 'Pending']
+            && (!('paymentVerified' in incoming()) || incoming().paymentVerified == false)
+            && (!('paymentFlag' in incoming()) || incoming().paymentFlag == '')
+            && (!('paymentFlagReason' in incoming()) || incoming().paymentFlagReason == '')
+            && (!('confirmedAt' in incoming()) || incoming().confirmedAt == '')
           )
         );
 
@@ -824,10 +845,17 @@ service cloud.firestore {
     match /storeUsers/{userId} {
       allow get: if isValidId(userId) && (
         isAdmin() ||
-        (isSignedIn() && 'email' in request.auth.token && existing().email.lower() == request.auth.token.email.lower())
+        (
+          isSignedIn() &&
+          'email' in request.auth.token &&
+          (
+            existing().email == request.auth.token.email.lower() ||
+            existing().email.lower() == request.auth.token.email.lower()
+          )
+        )
       );
       allow list: if isAdmin() || (
-        isSignedIn() && 'email' in request.auth.token && resource.data.email.lower() == request.auth.token.email.lower()
+        isSignedIn() && 'email' in request.auth.token && resource.data.email == request.auth.token.email.lower()
       );
 
       allow create: if isValidId(userId)
@@ -840,6 +868,13 @@ service cloud.firestore {
             isSignedIn()
             && 'email' in request.auth.token
             && incoming().email.lower() == request.auth.token.email.lower()
+          ) ||
+          (
+            userId.matches('^u-[a-z0-9\\-]+$')
+            && incoming().authMethod == 'email'
+            && incoming().email.size() >= 5
+            && incoming().email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+            && (!('avatar' in incoming()) || incoming().avatar.size() <= 2048)
           )
         );
 

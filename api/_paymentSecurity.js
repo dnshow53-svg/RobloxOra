@@ -399,6 +399,192 @@ export async function verifyFirebaseAdminIdToken(idToken) {
   return payload;
 }
 
+export async function verifyFirebasePhoneIdToken(idToken) {
+  if (typeof idToken !== 'string') return null;
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, sigB64] = parts;
+  let header;
+  let payload;
+  try {
+    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!header || header.alg !== 'RS256' || !header.kid) return null;
+
+  let certs = await getFirebasePublicCerts(false);
+  let certPem = certs?.[header.kid];
+  if (!certPem) {
+    certs = await getFirebasePublicCerts(true);
+    certPem = certs?.[header.kid];
+  }
+  if (!certPem) return null;
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const signature = Buffer.from(sigB64, 'base64url');
+  if (!verifier.verify(certPem, signature)) return null;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (
+    payload.aud !== FIREBASE_PROJECT_ID ||
+    payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}` ||
+    typeof payload.exp !== 'number' ||
+    payload.exp <= nowSec ||
+    typeof payload.iat !== 'number' ||
+    payload.iat > nowSec + 300 ||
+    !payload.sub ||
+    typeof payload.phone_number !== 'string' ||
+    !/^\+[1-9]\d{7,14}$/.test(payload.phone_number.trim())
+  ) {
+    return null;
+  }
+  return payload;
+}
+
+export function normalizeAnyPhoneE164(rawPhone) {
+  const cleaned = String(rawPhone || '').trim().replace(/[\s\-().]/g, '');
+  if (!cleaned) return '';
+  const hasPlus = cleaned.startsWith('+');
+  const digits = cleaned.replace(/[^\d]/g, '');
+  if (!digits) return '';
+  if (!hasPlus && /^01[3-9]\d{8}$/.test(digits)) {
+    return `+880${digits.slice(1)}`;
+  }
+  if (!hasPlus && /^1[3-9]\d{8}$/.test(digits)) {
+    return `+880${digits}`;
+  }
+  if (/^8801[3-9]\d{8}$/.test(digits)) {
+    return `+${digits}`;
+  }
+  if (hasPlus && /^[1-9]\d{7,14}$/.test(digits)) {
+    return `+${digits}`;
+  }
+  return '';
+}
+
+export function createEmailOtpChallengeToken(email, otpCode) {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanOtp = String(otpCode || '').trim();
+  const exp = Date.now() + 10 * 60 * 1000;
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const otpMac = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(`otp:${cleanEmail}:${cleanOtp}:${exp}:${nonce}`, 'utf8')
+    .digest('hex');
+  const payload = { email: cleanEmail, exp, nonce, otpMac };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(`otp-chal:${encoded}`, 'utf8')
+    .digest('hex');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyEmailOtpChallenge(email, otpCode, challengeToken) {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanOtp = String(otpCode || '').trim();
+  if (!cleanEmail || !/^\d{6}$/.test(cleanOtp) || typeof challengeToken !== 'string' || !challengeToken.includes('.')) {
+    return false;
+  }
+  const [encoded, providedSig] = challengeToken.split('.');
+  if (!encoded || !providedSig) return false;
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(`otp-chal:${encoded}`, 'utf8')
+    .digest('hex');
+  const a = Buffer.from(providedSig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+
+  try {
+    const decoded = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (
+      !decoded ||
+      decoded.email !== cleanEmail ||
+      typeof decoded.exp !== 'number' ||
+      decoded.exp < Date.now() ||
+      !decoded.nonce ||
+      !decoded.otpMac
+    ) {
+      return false;
+    }
+    const candidateMac = crypto
+      .createHmac('sha256', getSessionSigningKey())
+      .update(`otp:${cleanEmail}:${cleanOtp}:${decoded.exp}:${decoded.nonce}`, 'utf8')
+      .digest('hex');
+    const c = Buffer.from(candidateMac, 'utf8');
+    const d = Buffer.from(String(decoded.otpMac), 'utf8');
+    return c.length === d.length && crypto.timingSafeEqual(c, d);
+  } catch {
+    return false;
+  }
+}
+
+export function createVerifiedEmailProofToken(email) {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const payload = {
+    email: cleanEmail,
+    purpose: 'signup_email_verified',
+    exp: Date.now() + 20 * 60 * 1000,
+    jti: crypto.randomBytes(8).toString('hex'),
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(`email-proof:${encoded}`, 'utf8')
+    .digest('hex');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyEmailProofToken(token, expectedEmail) {
+  const cleanExpected = String(expectedEmail || '').trim().toLowerCase();
+  if (!cleanExpected || typeof token !== 'string' || !token.includes('.')) return false;
+  const [encoded, providedSig] = token.split('.');
+  if (!encoded || !providedSig) return false;
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(`email-proof:${encoded}`, 'utf8')
+    .digest('hex');
+  const a = Buffer.from(providedSig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const decoded = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    return Boolean(
+      decoded &&
+        decoded.purpose === 'signup_email_verified' &&
+        decoded.email === cleanExpected &&
+        typeof decoded.exp === 'number' &&
+        decoded.exp >= Date.now()
+    );
+  } catch {
+    return false;
+  }
+}
+
+const adminFailedAttemptsMap = new Map();
+
+export function recordAdminFailedAttempt(clientKey) {
+  const key = String(clientKey || 'unknown');
+  const now = Date.now();
+  const existing = adminFailedAttemptsMap.get(key);
+  if (!existing || existing.resetAt <= now) {
+    const next = { count: 1, resetAt: now + 30 * 60 * 1000 };
+    adminFailedAttemptsMap.set(key, next);
+    return 1;
+  }
+  existing.count += 1;
+  return existing.count;
+}
+
+export function resetAdminFailedAttempts(clientKey) {
+  adminFailedAttemptsMap.delete(String(clientKey || 'unknown'));
+}
+
 export function normalizeMethodName(method) {
   const m = String(method || '').toLowerCase();
   if (m.includes('rocket') || m.includes('dbbl')) return 'Rocket';

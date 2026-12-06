@@ -9,3 +9,14 @@ export function sendAccountCreatedWelcomeEmail(params: {
   messageId?: string;
   reason?: string;
 }>;
+
+export function sendGmailOtpVerificationEmail(params: {
+  email: string;
+  name?: string;
+  code: string;
+}): Promise<{
+  sent: boolean;
+  skipped?: boolean;
+  messageId?: string;
+  reason?: string;
+}>;

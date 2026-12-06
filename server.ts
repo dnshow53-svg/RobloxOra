@@ -14,6 +14,8 @@ import {
   checkRateLimit,
   createAdminToken,
   createCustomerToken,
+  createEmailOtpChallengeToken,
+  createVerifiedEmailProofToken,
   findDuplicateTrxRecord,
   getClientIp,
   getCustomerSessionFromRequest,
@@ -25,12 +27,15 @@ import {
   isSafeImageUrl,
   isSafeRobloxGroupUrl,
   markWelcomeEmailSent,
+  normalizeAnyPhoneE164,
   normalizeMethodName,
   normalizePhoneNumber,
   normalizeSecurityDatabaseFields,
   parseMfsSmsStrict,
   phonesMatch,
   reconcilePendingOrdersWithPayments,
+  recordAdminFailedAttempt,
+  resetAdminFailedAttempts,
   resetRateLimit,
   sanitizeUserForClient,
   validateMfsTrxId,
@@ -39,12 +44,18 @@ import {
   verifyAdminPassword,
   verifyAndProcessCustomerPayment,
   verifyCustomerPassword,
+  verifyEmailOtpChallenge,
+  verifyEmailProofToken,
   verifyFirebaseAdminIdToken,
   verifyFirebaseGoogleIdToken,
+  verifyFirebasePhoneIdToken,
   verifyWebhookRequest,
   withPaymentLock,
 } from './api/_paymentSecurity.js';
-import { sendAccountCreatedWelcomeEmail } from './api/_welcomeEmail.js';
+import {
+  sendAccountCreatedWelcomeEmail,
+  sendGmailOtpVerificationEmail,
+} from './api/_welcomeEmail.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -159,6 +170,8 @@ interface StoreUser {
   password: string;
   avatar?: string;
   authMethod?: 'google' | 'email';
+  emailVerified?: boolean;
+  phoneVerified?: boolean;
   lastSignedInAt?: string;
   welcomeEmailSent?: boolean;
   verificationTimer?: StoreVerificationTimer;
@@ -704,19 +717,28 @@ export async function startServer() {
     const password = typeof body.password === 'string' ? body.password : '';
 
     if (!verifyAdminEmail(cleanEmail) || !verifyAdminPassword(password)) {
+      const failedAttempts = recordAdminFailedAttempt(clientIp);
+      const dangerAlert = failedAttempts >= 2;
       appendSecurityLog(store, {
         category: 'suspicious',
-        eventType: 'ADMIN_LOGIN_FAILED',
+        eventType: dangerAlert ? 'ADMIN_LOGIN_DANGER_ALERT' : 'ADMIN_LOGIN_FAILED',
         userEmail: cleanEmail || undefined,
-        reason: 'Failed admin sign-in attempt.',
+        reason: dangerAlert
+          ? `DANGER ALERT: ${failedAttempts} consecutive wrong admin password attempts from ${clientIp}.`
+          : 'Failed admin sign-in attempt.',
         source: 'orders_api',
         ip: clientIp,
         flagged: true,
       });
       writeStoreFile(store);
-      res.status(401).json({ error: 'Invalid Admin email or password.' });
+      res.status(401).json({
+        error: 'Invalid Admin email or password.',
+        failedAttempts,
+        dangerAlert,
+      });
       return;
     }
+    resetAdminFailedAttempts(clientIp);
     resetRateLimit(rateBucket);
     const token = createAdminToken(ADMIN_EMAIL);
     res.json({ ok: true, email: ADMIN_EMAIL, token });
@@ -1730,6 +1752,12 @@ export async function startServer() {
         trxId?: string;
         senderPhone?: string;
         packageId?: string;
+        packageSnapshot?: {
+          packageTitle?: string;
+          robuxAmount?: number;
+          priceBdt?: number;
+          category?: string;
+        };
         expectedAmountBdt?: number;
         userEmail?: string;
         userName?: string;
@@ -1768,7 +1796,36 @@ export async function startServer() {
         return;
       }
 
-      const pkg = (store.packages || []).find((p) => p.id === String(body.packageId));
+      let pkg = (store.packages || []).find((p) => p.id === String(body.packageId));
+      if (!pkg && body.packageSnapshot && typeof body.packageSnapshot === 'object') {
+        const snap = body.packageSnapshot;
+        const snapRobux = Number(snap.robuxAmount);
+        const snapPrice = Number(snap.priceBdt);
+        const snapTitle = String(snap.packageTitle || '').trim().slice(0, 80);
+        if (
+          snapTitle &&
+          Number.isFinite(snapRobux) &&
+          snapRobux > 0 &&
+          snapRobux <= 10000000 &&
+          Number.isFinite(snapPrice) &&
+          snapPrice > 0 &&
+          snapPrice <= 10000000
+        ) {
+          pkg = {
+            id: String(body.packageId).slice(0, 128),
+            robux: Math.round(snapRobux),
+            title: snapTitle,
+            tierLabel: 'Cloud Package',
+            priceBdt: Math.round(snapPrice),
+            deliveryNote: 'Digital Delivery',
+            image: '/src/assets/images/pkg_starter_vault_1795779453204.jpg',
+            ...(typeof snap.category === 'string' && snap.category.trim()
+              ? { category: snap.category.trim().slice(0, 48) }
+              : {}),
+          };
+          store.packages = [...(store.packages || []), pkg];
+        }
+      }
       if (!pkg) {
         res.status(400).json({ error: 'Selected package does not exist.' });
         return;
@@ -2011,6 +2068,174 @@ export async function startServer() {
     res.json({ ok: true, user: sanitizeUserForClient(upgradedUser), token });
   });
 
+  // Gmail Verification OTP Send (for new Sign Up)
+  app.post('/api/auth/send-email-otp', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const rate = checkRateLimit(`email-otp:${clientIp}`, 8, 15 * 60 * 1000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Too many verification code requests. Please wait ${rate.retryAfterSec} seconds.`,
+      });
+      return;
+    }
+
+    store = ensureStoreFile();
+    const body = req.body as { email?: unknown; name?: unknown };
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    const cleanName = String(body.name || 'Friend').trim().slice(0, 120);
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'Please enter a valid Gmail address.' });
+      return;
+    }
+    if (verifyAdminEmail(cleanEmail)) {
+      res.status(403).json({ error: 'This email is reserved. Please use a customer Gmail address.' });
+      return;
+    }
+    const existingByEmail = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
+    if (existingByEmail) {
+      res.status(409).json({ error: 'An account with this Gmail already exists. Please sign in instead.' });
+      return;
+    }
+
+    const otpCode = String(crypto.randomInt(100000, 1000000));
+    const mailResult = await sendGmailOtpVerificationEmail({
+      email: cleanEmail,
+      name: cleanName,
+      code: otpCode,
+    });
+    if (!mailResult.sent) {
+      if (mailResult.skipped) {
+        res.status(503).json({
+          ok: false,
+          code: 'EMAIL_SERVICE_UNCONFIGURED',
+          error:
+            'Gmail code email server is not configured yet. Please verify your Gmail instantly with "Verify Gmail with Google" below.',
+        });
+        return;
+      }
+      res.status(502).json({
+        ok: false,
+        error:
+          'Could not send verification code to your Gmail right now. Please try again or use "Verify Gmail with Google" below.',
+      });
+      return;
+    }
+
+    const challengeToken = createEmailOtpChallengeToken(cleanEmail, otpCode);
+    res.json({ ok: true, challengeToken, expiresInSec: 600 });
+  });
+
+  // Gmail Verification OTP Confirm
+  app.post('/api/auth/verify-email-otp', (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const rate = checkRateLimit(`verify-email-otp:${clientIp}`, 12, 15 * 60 * 1000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        ok: false,
+        error: `Too many code verification attempts. Please wait ${rate.retryAfterSec} seconds.`,
+      });
+      return;
+    }
+
+    const body = req.body as { email?: unknown; otp?: unknown; challengeToken?: unknown };
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    const cleanOtp = String(body.otp || '').trim().replace(/\s+/g, '');
+    const challengeToken = typeof body.challengeToken === 'string' ? body.challengeToken.trim() : '';
+
+    if (!verifyEmailOtpChallenge(cleanEmail, cleanOtp, challengeToken)) {
+      res.status(400).json({
+        ok: false,
+        error: 'Invalid or expired Gmail verification code. Please check your inbox and try again.',
+      });
+      return;
+    }
+
+    const emailVerificationToken = createVerifiedEmailProofToken(cleanEmail);
+    res.json({ ok: true, emailVerificationToken });
+  });
+
+  // Check Google account during Sign Up (existing user logs straight in with zero welcome email; new user continues to Phone SMS OTP)
+  app.post('/api/auth/check-google-signup', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const rate = checkRateLimit(`google-signup-check:${clientIp}`, 15, 15 * 60 * 1000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Too many verification requests. Please wait ${rate.retryAfterSec} seconds.`,
+      });
+      return;
+    }
+
+    store = ensureStoreFile();
+    const body = req.body as { firebaseIdToken?: unknown };
+    const idToken = typeof body.firebaseIdToken === 'string' ? body.firebaseIdToken.trim() : '';
+    if (!idToken) {
+      res.status(400).json({ error: 'Missing Google authentication token.' });
+      return;
+    }
+
+    let payload = null;
+    try {
+      payload = await verifyFirebaseGoogleIdToken(idToken);
+    } catch {
+      res.status(503).json({
+        error: 'Google verification service is temporarily unreachable. Please try again.',
+      });
+      return;
+    }
+    if (!payload || !payload.email) {
+      res.status(401).json({ error: 'Invalid or expired Google session. Please try again.' });
+      return;
+    }
+
+    const cleanEmail = String(payload.email).trim().toLowerCase();
+    if (verifyAdminEmail(cleanEmail)) {
+      res.status(403).json({
+        error: 'This is the Store Owner Admin account. Please use "Admin Sign In" at the bottom.',
+      });
+      return;
+    }
+
+    const existing = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
+    const googleAvatar = sanitizeAvatarValue(
+      typeof payload.picture === 'string' ? payload.picture : ''
+    );
+    const googleName = String(payload.name || cleanEmail.split('@')[0] || 'Customer')
+      .trim()
+      .slice(0, 120);
+
+    if (existing) {
+      const nowIso = new Date().toISOString();
+      const updatedUser: StoreUser = {
+        ...existing,
+        ...(googleAvatar && !existing.avatar ? { avatar: googleAvatar } : {}),
+        authMethod: 'google',
+        lastSignedInAt: nowIso,
+        updatedAtMs: Math.max(existing.updatedAtMs || 0, Date.now()),
+      };
+      store.users = store.users.map((u) => (u.id === existing.id ? updatedUser : u));
+      writeStoreFile(store);
+      const token = createCustomerToken(updatedUser);
+      res.json({
+        ok: true,
+        existingUser: true,
+        user: sanitizeUserForClient(updatedUser),
+        token,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      existingUser: false,
+      email: cleanEmail,
+      name: googleName,
+      avatar: googleAvatar,
+    });
+  });
+
   // Customer Google Sign-In
   app.post('/api/users/google', async (req: Request, res: Response) => {
     const clientIp = getClientIp(req);
@@ -2067,6 +2292,8 @@ export async function startServer() {
       .slice(0, 120);
 
     const nowIso = new Date().toISOString();
+    let welcomeSentNow = false;
+
     if (!targetUser) {
       targetUser = {
         id: `usr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
@@ -2076,12 +2303,12 @@ export async function startServer() {
         password: hashCustomerPassword(crypto.randomBytes(24).toString('hex')),
         avatar: googleAvatar,
         authMethod: 'google',
+        emailVerified: true,
         lastSignedInAt: nowIso,
-        welcomeEmailSent: true,
+        welcomeEmailSent: false,
         updatedAtMs: Date.now(),
         createdAt: nowIso,
       };
-      markWelcomeEmailSent(store, cleanEmail);
       store.users = [...store.users, targetUser];
       writeStoreFile(store);
     } else {
@@ -2089,31 +2316,42 @@ export async function startServer() {
         ...targetUser,
         ...(googleAvatar && !targetUser.avatar ? { avatar: googleAvatar } : {}),
         authMethod: 'google',
+        emailVerified: true,
         lastSignedInAt: nowIso,
-        welcomeEmailSent: true,
         updatedAtMs: Math.max(targetUser.updatedAtMs || 0, Date.now()),
       };
-      markWelcomeEmailSent(store, cleanEmail);
       store.users = store.users.map((u) => (u.id === targetUser!.id ? targetUser! : u));
       writeStoreFile(store);
     }
 
     if (shouldSendWelcome) {
       const originUrl = `${req.protocol}://${req.get('host') || 'robuxora.vercel.app'}`;
-      await sendAccountCreatedWelcomeEmail({
+      const mailRes = await sendAccountCreatedWelcomeEmail({
         email: cleanEmail,
         name: targetUser.name,
         signupMethod: 'google',
         originUrl,
-      }).catch(() => {});
+      }).catch(() => ({ sent: false }));
+      if (mailRes?.sent) {
+        welcomeSentNow = true;
+        targetUser = { ...targetUser, welcomeEmailSent: true };
+        markWelcomeEmailSent(store, cleanEmail);
+        store.users = store.users.map((u) => (u.id === targetUser!.id ? targetUser! : u));
+        writeStoreFile(store);
+      }
     }
 
     resetRateLimit(`user-google:${clientIp}`);
     const token = createCustomerToken(targetUser);
-    res.json({ ok: true, user: sanitizeUserForClient(targetUser), token });
+    res.json({
+      ok: true,
+      user: sanitizeUserForClient(targetUser),
+      token,
+      welcomeEmailSent: welcomeSentNow,
+    });
   });
 
-  // Customer Sign Up (rejects reserved Admin email & duplicate emails, hashes password)
+  // Customer Sign Up (requires verified Gmail + verified Phone SMS OTP, sends clean Big Congratulations email to new accounts only)
   app.post('/api/users', async (req: Request, res: Response) => {
     const clientIp = getClientIp(req);
     const rate = checkRateLimit(`user-signup:${clientIp}`, 10, 15 * 60 * 1000);
@@ -2126,19 +2364,24 @@ export async function startServer() {
     }
 
     store = ensureStoreFile();
-    const body = req.body as Partial<StoreUser>;
+    const body = req.body as Partial<StoreUser> & {
+      emailVerificationToken?: unknown;
+      googleEmailIdToken?: unknown;
+      phoneFirebaseIdToken?: unknown;
+    };
     const cleanEmail = String(body.email || '').trim().toLowerCase();
     const cleanName = String(body.name || '').trim().slice(0, 120);
-    const cleanPhone = String(body.phone || '').trim().slice(0, 40);
+    const rawPhone = String(body.phone || '').trim().slice(0, 40);
+    const normalizedE164Phone = normalizeAnyPhoneE164(rawPhone);
     const password = String(body.password || '');
     if (
       !cleanEmail ||
       !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) ||
       !cleanName ||
-      !cleanPhone ||
+      !normalizedE164Phone ||
       password.length < 4
     ) {
-      res.status(400).json({ error: 'Please provide a valid Gmail, name, phone, and password (minimum 4 characters).' });
+      res.status(400).json({ error: 'Please provide a valid Gmail, name, phone number, and password (minimum 4 characters).' });
       return;
     }
 
@@ -2150,6 +2393,42 @@ export async function startServer() {
     const existingByEmail = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
     if (existingByEmail) {
       res.status(409).json({ error: 'An account with this Gmail already exists. Please sign in instead.' });
+      return;
+    }
+
+    // 1. Verify Gmail Proof (either Email OTP token or Google ID token)
+    const emailProofToken =
+      typeof body.emailVerificationToken === 'string' ? body.emailVerificationToken.trim() : '';
+    const googleEmailIdToken =
+      typeof body.googleEmailIdToken === 'string' ? body.googleEmailIdToken.trim() : '';
+
+    let emailVerified = false;
+    let signupMethod: 'email' | 'google' = 'email';
+    if (emailProofToken && verifyEmailProofToken(emailProofToken, cleanEmail)) {
+      emailVerified = true;
+    } else if (googleEmailIdToken) {
+      const gPayload = await verifyFirebaseGoogleIdToken(googleEmailIdToken).catch(() => null);
+      if (gPayload && String(gPayload.email || '').trim().toLowerCase() === cleanEmail) {
+        emailVerified = true;
+        signupMethod = 'google';
+      }
+    }
+
+    if (!emailVerified) {
+      res.status(400).json({ error: 'Please complete Gmail verification before creating your account.' });
+      return;
+    }
+
+    // 2. Verify Phone SMS OTP Proof (Firebase Phone ID Token)
+    const phoneFirebaseIdToken =
+      typeof body.phoneFirebaseIdToken === 'string' ? body.phoneFirebaseIdToken.trim() : '';
+    const phonePayload = phoneFirebaseIdToken
+      ? await verifyFirebasePhoneIdToken(phoneFirebaseIdToken).catch(() => null)
+      : null;
+    if (!phonePayload || String(phonePayload.phone_number || '').trim() !== normalizedE164Phone) {
+      res.status(400).json({
+        error: 'Please verify your mobile number using the SMS OTP sent to your Messages app.',
+      });
       return;
     }
 
@@ -2169,37 +2448,50 @@ export async function startServer() {
 
     const shouldSendWelcome = !hasWelcomeEmailBeenSent(store, cleanEmail);
     const createdAtIso = String(body.createdAt || new Date().toISOString());
-    const created: StoreUser = {
+    let created: StoreUser = {
       id: String(body.id || `usr-${Date.now()}`).slice(0, 128),
       name: cleanName,
       email: cleanEmail,
-      phone: cleanPhone,
+      phone: normalizedE164Phone,
       password: hashCustomerPassword(password),
       avatar: cleanAvatar,
-      authMethod: 'email',
+      authMethod: signupMethod,
+      emailVerified: true,
+      phoneVerified: true,
       lastSignedInAt: createdAtIso,
-      welcomeEmailSent: true,
+      welcomeEmailSent: false,
       verificationTimer: cleanTimer,
       verifiedRobloxTimers: cleanTimersMap,
       updatedAtMs: incomingTs,
       createdAt: createdAtIso,
     };
-    markWelcomeEmailSent(store, cleanEmail);
     store.users = [...store.users, created];
     writeStoreFile(store);
 
+    let welcomeSentNow = false;
     if (shouldSendWelcome) {
       const originUrl = `${req.protocol}://${req.get('host') || 'robuxora.vercel.app'}`;
-      await sendAccountCreatedWelcomeEmail({
+      const mailRes = await sendAccountCreatedWelcomeEmail({
         email: cleanEmail,
         name: created.name,
-        signupMethod: 'email',
+        signupMethod,
         originUrl,
-      }).catch(() => {});
+      }).catch(() => ({ sent: false }));
+      if (mailRes?.sent) {
+        welcomeSentNow = true;
+        created = { ...created, welcomeEmailSent: true };
+        markWelcomeEmailSent(store, cleanEmail);
+        store.users = store.users.map((u) => (u.id === created.id ? created : u));
+        writeStoreFile(store);
+      }
     }
 
     const token = createCustomerToken(created);
-    res.status(201).json({ ...sanitizeUserForClient(created), token });
+    res.status(201).json({
+      ...sanitizeUserForClient(created),
+      token,
+      welcomeEmailSent: welcomeSentNow,
+    });
   });
 
   app.patch('/api/users/:id', (req: Request, res: Response) => {
