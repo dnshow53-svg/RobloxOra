@@ -1179,9 +1179,19 @@ export async function upsertStoreOrder(
         return safeId;
       }
 
-      // Unauthenticated (Gmail + Password) customer path: rules permit schema-validated create only
+      // Unauthenticated (Gmail + Password or Phone-OTP-only) customer path:
+      // Security rules permit schema-validated CREATE only (no overwrite of existing docs).
+      // When converting an existing Waiting placeholder -> Pending payment, write directly under fresh paid doc ID in 1 round trip.
       if (effectiveStatus !== 'Waiting' && effectiveStatus !== 'Pending') {
         return safeId;
+      }
+      if (effectiveStatus === 'Pending' && options?.mode === 'update') {
+        const freshId = buildFreshPaidOrderDocId(safeId);
+        await setDoc(doc(db, 'storeOrders', freshId), {
+          ...createPayload,
+          id: freshId,
+        });
+        return freshId;
       }
       try {
         await setDoc(ref, createPayload);

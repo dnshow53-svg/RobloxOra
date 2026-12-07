@@ -608,6 +608,25 @@ interface RawBodyRequest extends Request {
 export async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  const MAX_ADMIN_SSE_CLIENTS = 50;
+  const adminSseClients = new Set<Response>();
+
+  const broadcastAdminEvent = (eventType: string, payload: unknown): void => {
+    if (adminSseClients.size === 0) return;
+    const message = `event: ${eventType}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const clientRes of Array.from(adminSseClients)) {
+      try {
+        if (clientRes.writableEnded || clientRes.destroyed) {
+          adminSseClients.delete(clientRes);
+          continue;
+        }
+        clientRes.write(message);
+      } catch {
+        adminSseClients.delete(clientRes);
+      }
+    }
+  };
+
   app.use((req, res, next) => {
     applySecurityHeaders(res, req.path.startsWith('/api'));
     next();
@@ -684,6 +703,70 @@ export async function startServer() {
       return;
     }
     res.json({ ok: true, email: ADMIN_EMAIL });
+  });
+
+  // Real-time Server-Sent Events (SSE) push stream for authenticated Admin panel
+  app.get('/api/admin/events', (req: Request, res: Response) => {
+    if (!isAdminRequest(req)) {
+      res.status(401).json({ ok: false, error: 'Admin authentication required.' });
+      return;
+    }
+    if (adminSseClients.size >= MAX_ADMIN_SSE_CLIENTS) {
+      res.status(429).json({ error: 'Too many active admin live streams.' });
+      return;
+    }
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, serverTimeMs: Date.now() })}\n\n`);
+
+    adminSseClients.add(res);
+    const heartbeat = setInterval(() => {
+      try {
+        if (res.writableEnded || res.destroyed) {
+          clearInterval(heartbeat);
+          adminSseClients.delete(res);
+          return;
+        }
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        adminSseClients.delete(res);
+      }
+    }, 20000);
+
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      adminSseClients.delete(res);
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+  });
+
+  // Lightweight Admin-only live orders & payments snapshot (fast polling fallback without heavy catalog/images)
+  app.get('/api/orders/live', (req: Request, res: Response) => {
+    if (!isAdminRequest(req)) {
+      res.status(401).json({ error: 'Admin authentication required.' });
+      return;
+    }
+    store = ensureStoreFile();
+    const reconcileResult = reconcilePendingOrdersWithPayments(store, 'orders_api');
+    if (reconcileResult.changed) {
+      writeStoreFile(store);
+    }
+    res.json({
+      ok: true,
+      orders: store.orders,
+      deletedOrderIds: store.deletedOrderIds,
+      verifiedPayments: store.verifiedPayments || [],
+      paymentSecurityLogs: store.paymentSecurityLogs || [],
+      serverTimeMs: Date.now(),
+    });
   });
 
   // Admin authentication endpoint (strict exact email + rate-limited + signed Bearer token)
@@ -1078,6 +1161,7 @@ export async function startServer() {
 
       store.orders = [created, ...store.orders];
       writeStoreFile(store);
+      broadcastAdminEvent('order_upsert', { order: created });
       res.status(201).json(created);
     });
   });
@@ -1233,6 +1317,7 @@ export async function startServer() {
 
       store.orders = store.orders.map((o) => (o.id === id ? updated : o));
       writeStoreFile(store);
+      broadcastAdminEvent('order_upsert', { order: updated });
       res.json(updated);
     });
   });
@@ -1248,6 +1333,7 @@ export async function startServer() {
     }
     store.orders = store.orders.filter((o) => o.id !== id);
     writeStoreFile(store);
+    broadcastAdminEvent('order_deleted', { id, deletedOrderIds: store.deletedOrderIds });
     res.json({ ok: true, deletedOrderIds: store.deletedOrderIds });
   });
 
@@ -1402,6 +1488,17 @@ export async function startServer() {
       }
 
       writeStoreFile(store);
+      broadcastAdminEvent('payment_upsert', { entry });
+      const touchedNumbers = new Set([
+        ...reconciled.approvedOrders,
+        ...reconciled.flaggedOrders,
+      ]);
+      for (const orderNum of touchedNumbers) {
+        const updatedOrder = store.orders.find((o) => o.orderNumber === orderNum);
+        if (updatedOrder) {
+          broadcastAdminEvent('order_upsert', { order: updatedOrder });
+        }
+      }
       res.status(201).json({
         entry,
         autoApprovedOrder: reconciled.approvedOrders[0] ?? null,
@@ -1727,6 +1824,13 @@ export async function startServer() {
 
       store.verifiedPayments = [entry, ...store.verifiedPayments];
       writeStoreFile(store);
+      broadcastAdminEvent('payment_upsert', { entry });
+      if (matchingOrder) {
+        const updatedMatchingOrder = store.orders.find((o) => o.id === matchingOrder.id);
+        if (updatedMatchingOrder) {
+          broadcastAdminEvent('order_upsert', { order: updatedMatchingOrder });
+        }
+      }
       res.status(201).json({ ok: true, entry, autoApprovedOrder, flagged });
     });
   });
@@ -1964,6 +2068,7 @@ export async function startServer() {
       }
 
       writeStoreFile(store);
+      broadcastAdminEvent('order_upsert', { order: savedOrder });
       res.status(existingWaiting ? 200 : 201).json({
         ok: true,
         valid: true,
@@ -2217,11 +2322,13 @@ export async function startServer() {
       };
       store.users = store.users.map((u) => (u.id === existing.id ? updatedUser : u));
       writeStoreFile(store);
+      const safeUser = sanitizeUserForClient(updatedUser);
+      broadcastAdminEvent('user_upsert', { user: safeUser });
       const token = createCustomerToken(updatedUser);
       res.json({
         ok: true,
         existingUser: true,
-        user: sanitizeUserForClient(updatedUser),
+        user: safeUser,
         token,
       });
       return;
@@ -2342,10 +2449,12 @@ export async function startServer() {
     }
 
     resetRateLimit(`user-google:${clientIp}`);
+    const safeTargetUser = sanitizeUserForClient(targetUser);
+    broadcastAdminEvent('user_upsert', { user: safeTargetUser });
     const token = createCustomerToken(targetUser);
     res.json({
       ok: true,
-      user: sanitizeUserForClient(targetUser),
+      user: safeTargetUser,
       token,
       welcomeEmailSent: welcomeSentNow,
     });
@@ -2487,8 +2596,10 @@ export async function startServer() {
     }
 
     const token = createCustomerToken(created);
+    const safeCreated = sanitizeUserForClient(created);
+    broadcastAdminEvent('user_upsert', { user: safeCreated });
     res.status(201).json({
-      ...sanitizeUserForClient(created),
+      ...safeCreated,
       token,
       welcomeEmailSent: welcomeSentNow,
     });
@@ -2591,12 +2702,14 @@ export async function startServer() {
       );
     }
     writeStoreFile(store);
+    const safeUpdated = sanitizeUserForClient(updated);
+    broadcastAdminEvent('user_upsert', { user: safeUpdated });
     const rotatedToken =
       !adminAuthed && nextEmail !== prevEmailLower
         ? createCustomerToken(updated)
         : undefined;
     res.json({
-      ...sanitizeUserForClient(updated),
+      ...safeUpdated,
       ...(rotatedToken ? { token: rotatedToken } : {}),
     });
   });

@@ -795,8 +795,27 @@ export default async function handler(req, res) {
     return;
   }
 
-  // /api/orders & /api/orders/:id
+  // /api/orders/live (Admin only), /api/orders & /api/orders/:id
   if (parts[0] === 'orders') {
+    if (parts.length === 2 && parts[1] === 'live' && method === 'GET') {
+      if (!adminAuthed) {
+        res.status(401).json({ error: 'Admin authentication required.' });
+        return;
+      }
+      const reconcileResult = reconcilePendingOrdersWithPayments(store, 'orders_api');
+      if (reconcileResult.changed) {
+        await writeStoreAsync(store);
+      }
+      res.status(200).json({
+        ok: true,
+        orders: store.orders,
+        deletedOrderIds: store.deletedOrderIds,
+        verifiedPayments: store.verifiedPayments || [],
+        paymentSecurityLogs: store.paymentSecurityLogs || [],
+        serverTimeMs: Date.now(),
+      });
+      return;
+    }
     if (parts.length === 1 && method === 'POST') {
       await withPaymentLock(async () => {
         store = await ensureStoreLoaded();

@@ -163,6 +163,24 @@ const ORDER_STATUS_RANK: Record<OrderStatus, number> = {
   Completed: 4,
 };
 
+const LIVE_SYNC_CHANNEL_NAME = 'robuxora_live_sync_v1';
+
+type LiveSyncMessage =
+  | { type: 'order_upsert'; order: OrderRecord }
+  | { type: 'order_deleted'; id: string }
+  | { type: 'user_upsert'; user: RegisteredUser };
+
+function broadcastLiveSyncMessage(message: LiveSyncMessage): void {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
+  try {
+    const channel = new BroadcastChannel(LIVE_SYNC_CHANNEL_NAME);
+    channel.postMessage(message);
+    channel.close();
+  } catch {
+    // Ignore BroadcastChannel unavailability in restricted WebViews
+  }
+}
+
 function pickFresherOrder(existingOrder: OrderRecord, candidateOrder: OrderRecord): OrderRecord {
   const existingRank = ORDER_STATUS_RANK[existingOrder.status] ?? 0;
   const candidateRank = ORDER_STATUS_RANK[candidateOrder.status] ?? 0;
@@ -714,6 +732,7 @@ export default function App() {
   const inFlightReconcileOrderIdsRef = useRef<Set<string>>(new Set());
   const isFlushingPendingCloudRef = useRef(false);
   const isRefreshingCloudOrdersRef = useRef(false);
+  const isFastSyncingOrdersRef = useRef(false);
 
   const getAdminAuthHeaders = useCallback((includeJson = true): Record<string, string> => {
     const headers: Record<string, string> = {};
@@ -1034,15 +1053,23 @@ export default function App() {
         ];
         setOrders(nextOrders);
         saveOrders(nextOrders);
+        broadcastLiveSyncMessage({ type: 'order_upsert', order: waitingOrder });
       }
 
       try {
-        const res = await fetch('/api/orders', {
-          method: 'POST',
-          headers: getCustomerAuthHeaders(),
-          body: JSON.stringify(waitingOrder),
-        });
-        if (res.ok) {
+        const [apiOutcome, cloudOutcome] = await Promise.allSettled([
+          fetch('/api/orders', {
+            method: 'POST',
+            headers: getCustomerAuthHeaders(),
+            body: JSON.stringify(waitingOrder),
+          }),
+          upsertStoreOrder(waitingOrder, {
+            isAdminMode: isCloudConnectedRef.current,
+            mode: existing ? 'update' : 'create',
+          }),
+        ]);
+
+        if (apiOutcome.status === 'fulfilled' && apiOutcome.value.ok) {
           markOrderIdPushed(waitingOrder.id);
           try {
             localStorage.setItem(syncFlagKey, '1');
@@ -1050,15 +1077,12 @@ export default function App() {
             // ignore
           }
         }
-        try {
-          const writtenId = await upsertStoreOrder(waitingOrder, {
-            isAdminMode: isCloudConnectedRef.current,
-            mode: existing ? 'update' : 'create',
-          });
+
+        if (cloudOutcome.status === 'fulfilled') {
           dequeuePendingCloudOrder(waitingOrder.id);
-          if (writtenId) markOrderIdPushed(writtenId);
-        } catch (err) {
-          console.warn('Cloud waiting order write warning:', err);
+          if (cloudOutcome.value) markOrderIdPushed(cloudOutcome.value);
+        } else {
+          console.warn('Cloud waiting order write warning:', cloudOutcome.reason);
           enqueuePendingCloudOrder(waitingOrder);
         }
       } catch {
@@ -1068,7 +1092,7 @@ export default function App() {
         inFlightOrderIdsRef.current.delete(waitingOrder.id);
       }
     },
-    []
+    [getCustomerAuthHeaders]
   );
 
   const cancelWaitingOrderForTimer = useCallback(async (verifiedAtMs: number) => {
@@ -1453,22 +1477,6 @@ export default function App() {
           }
         }
 
-        for (const uPush of usersToPushToServer) {
-          await fetch(`/api/users/${encodeURIComponent(uPush.id)}`, {
-            method: 'PATCH',
-            headers: getCustomerAuthHeaders(),
-            body: JSON.stringify({
-              name: uPush.name,
-              email: uPush.email,
-              phone: uPush.phone,
-              avatar: uPush.avatar ?? '',
-              verificationTimer: uPush.verificationTimer,
-              verifiedRobloxTimers: uPush.verifiedRobloxTimers,
-              updatedAtMs: uPush.updatedAtMs ?? Date.now(),
-            }),
-          }).catch(() => {});
-        }
-
         const latestLocalUsers = loadUsers().filter((llu) =>
           isAuthedAdmin ? true : llu.email.toLowerCase() === activeSessionEmail
         );
@@ -1490,6 +1498,30 @@ export default function App() {
             });
           }
         }
+
+        const syncedUsersNow = Array.from(userByEmail.values());
+        setUsers(syncedUsersNow);
+        saveUsers(syncedUsersNow);
+
+        if (usersToPushToServer.length > 0) {
+          void Promise.allSettled(
+            usersToPushToServer.map((uPush) =>
+              fetch(`/api/users/${encodeURIComponent(uPush.id)}`, {
+                method: 'PATCH',
+                headers: getCustomerAuthHeaders(),
+                body: JSON.stringify({
+                  name: uPush.name,
+                  email: uPush.email,
+                  phone: uPush.phone,
+                  avatar: uPush.avatar ?? '',
+                  verificationTimer: uPush.verificationTimer,
+                  verifiedRobloxTimers: uPush.verifiedRobloxTimers,
+                  updatedAtMs: uPush.updatedAtMs ?? Date.now(),
+                }),
+              })
+            )
+          );
+        }
       }
 
       const syncedUsers = Array.from(userByEmail.values());
@@ -1506,19 +1538,26 @@ export default function App() {
       const rawServerOrders = Array.isArray(serverData.orders)
         ? serverData.orders
         : [];
+      const staleDeletedServerIds: string[] = [];
       for (const so of rawServerOrders) {
         if (deletedOrderIds.has(so.id)) {
+          staleDeletedServerIds.push(so.id);
+        }
+      }
+      if (staleDeletedServerIds.length > 0) {
+        for (const delId of staleDeletedServerIds) {
           if (sessionRef.current?.role === 'admin' && adminTokenRef.current) {
-            await fetch(`/api/orders/${encodeURIComponent(so.id)}`, {
+            void fetch(`/api/orders/${encodeURIComponent(delId)}`, {
               method: 'DELETE',
               headers: getAdminAuthHeaders(false),
             }).catch(() => {});
           }
           if (isCloudConnectedRef.current) {
-            void removeStoreOrder(so.id).catch(() => {});
+            void removeStoreOrder(delId).catch(() => {});
           }
         }
       }
+
       const serverOrders = rawServerOrders
         .filter(
           (so) =>
@@ -1601,7 +1640,7 @@ export default function App() {
         }
       }
 
-      // Push any local orders missing from Express (only when authenticated)
+      // Compute unsent local orders missing from server and render merged orders IMMEDIATELY without waiting on network pushes
       const unsentLocalOrders =
         isAuthedAdmin || isAuthedCustomer
           ? [
@@ -1616,22 +1655,8 @@ export default function App() {
               ),
             ]
           : [];
-      for (const uo of unsentLocalOrders) {
-        try {
-          const postRes = await fetch('/api/orders', {
-            method: 'POST',
-            headers: getCustomerAuthHeaders(),
-            body: JSON.stringify(uo),
-          });
-          if (postRes.ok) {
-            markOrderIdPushed(uo.id);
-          }
-        } catch {
-          // retry next sync
-        }
-      }
 
-      // Merge server orders + unsent local orders + latest local orders if a local mutation happened mid-sync
+      // Merge server orders + unsent local orders + latest local orders immediately before background pushes
       const latestDeletedIds = loadDeletedOrderIds();
       const latestLocalOrders =
         syncEpochRef.current !== startEpoch ? loadOrders() : localOrders;
@@ -1681,6 +1706,21 @@ export default function App() {
       );
       setOrders(sortedOrders);
       saveOrders(sortedOrders);
+
+      if (unsentLocalOrders.length > 0) {
+        void Promise.allSettled(
+          unsentLocalOrders.map(async (uo) => {
+            const postRes = await fetch('/api/orders', {
+              method: 'POST',
+              headers: getCustomerAuthHeaders(),
+              body: JSON.stringify(uo),
+            });
+            if (postRes.ok) {
+              markOrderIdPushed(uo.id);
+            }
+          })
+        );
+      }
 
       // When Admin has Firestore connected, mirror newly synced customer timers/orders to Firestore
       if (sessionRef.current?.role === 'admin' && isCloudConnectedRef.current) {
@@ -1953,6 +1993,193 @@ export default function App() {
     }
   }, [getAdminAuthHeaders, getCustomerAuthHeaders, persistUserVerificationTimer]);
 
+  const applyLiveOrderUpsert = useCallback((rawOrder: OrderRecord) => {
+    if (!rawOrder || !rawOrder.id) return;
+    const deleted = loadDeletedOrderIds();
+    if (deleted.has(rawOrder.id) || inFlightDeletedOrderIdsRef.current.has(rawOrder.id)) {
+      return;
+    }
+    const normalized: OrderRecord = {
+      ...rawOrder,
+      status: normalizeOrderStatus(rawOrder.status),
+      priceBdt: Number(rawOrder.priceBdt) || 0,
+      robuxAmount: Number(rawOrder.robuxAmount) || 0,
+      paymentVerified: Boolean(rawOrder.paymentVerified),
+    };
+    markOrderIdPushed(normalized.id);
+    syncEpochRef.current += 1;
+
+    setOrders((prev) => {
+      const byId = new Map<string, OrderRecord>();
+      for (const ord of prev) {
+        if (!deleted.has(ord.id) && !inFlightDeletedOrderIdsRef.current.has(ord.id)) {
+          byId.set(ord.id, ord);
+        }
+      }
+      const existing = byId.get(normalized.id);
+      byId.set(
+        normalized.id,
+        existing ? pickFresherOrder(existing, normalized) : normalized
+      );
+      const next = deduplicateSupersededWaitingOrders(
+        Array.from(byId.values()).sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        ),
+        sessionRef.current?.role === 'admin' && isCloudConnectedRef.current
+      );
+      ordersRef.current = next;
+      saveOrders(next);
+      return next;
+    });
+
+    if (
+      sessionRef.current?.role === 'admin' &&
+      isCloudConnectedRef.current &&
+      !cloudOrderIdsRef.current.has(normalized.id)
+    ) {
+      void upsertStoreOrder(normalized).catch(() => {});
+    }
+  }, []);
+
+  const applyLiveOrderDeleted = useCallback((orderId: string) => {
+    if (!orderId) return;
+    markOrderIdDeleted(orderId);
+    syncEpochRef.current += 1;
+    setOrders((prev) => {
+      const next = prev.filter((o) => o.id !== orderId);
+      ordersRef.current = next;
+      saveOrders(next);
+      return next;
+    });
+  }, []);
+
+  const applyLiveUserUpsert = useCallback((rawUser: RegisteredUser) => {
+    if (!rawUser || !rawUser.email) return;
+    const cleanEmail = rawUser.email.trim().toLowerCase();
+    setUsers((prev) => {
+      const idx = prev.findIndex(
+        (u) => u.id === rawUser.id || u.email.trim().toLowerCase() === cleanEmail
+      );
+      const next =
+        idx >= 0
+          ? prev.map((u, i) =>
+              i === idx ? mergeRegisteredUserRecords(u, rawUser) : u
+            )
+          : [rawUser, ...prev];
+      usersRef.current = next;
+      saveUsers(next);
+      return next;
+    });
+  }, []);
+
+  const syncOrdersFastFromServer = useCallback(async () => {
+    if (
+      sessionRef.current?.role !== 'admin' ||
+      !adminTokenRef.current ||
+      isFastSyncingOrdersRef.current
+    ) {
+      return;
+    }
+    isFastSyncingOrdersRef.current = true;
+    const startEpoch = syncEpochRef.current;
+    try {
+      const res = await fetch('/api/orders/live', {
+        cache: 'no-store',
+        headers: getAdminAuthHeaders(false),
+      });
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        orders?: OrderRecord[];
+        deletedOrderIds?: string[];
+        verifiedPayments?: VerifiedPaymentRecord[];
+        paymentSecurityLogs?: PaymentSecurityLog[];
+      } | null;
+      if (!data || !data.ok) return;
+
+      if (Array.isArray(data.deletedOrderIds) && data.deletedOrderIds.length > 0) {
+        markOrderIdsDeleted(data.deletedOrderIds);
+      }
+      if (Array.isArray(data.verifiedPayments)) {
+        setVerifiedPayments((prev) =>
+          mergeVerifiedPaymentLists(
+            data.verifiedPayments || [],
+            prev,
+            inFlightDeletedPaymentIdsRef.current
+          )
+        );
+      }
+      if (Array.isArray(data.paymentSecurityLogs)) {
+        setPaymentSecurityLogs(data.paymentSecurityLogs);
+      }
+
+      if (Array.isArray(data.orders)) {
+        const deletedIds = loadDeletedOrderIds();
+        const byId = new Map<string, OrderRecord>();
+        const mergeCandidate = (candidate: OrderRecord) => {
+          if (
+            deletedIds.has(candidate.id) ||
+            inFlightDeletedOrderIdsRef.current.has(candidate.id)
+          ) {
+            return;
+          }
+          const existing = byId.get(candidate.id);
+          byId.set(
+            candidate.id,
+            existing ? pickFresherOrder(existing, candidate) : candidate
+          );
+        };
+
+        for (const rawOrd of data.orders) {
+          if (
+            deletedIds.has(rawOrd.id) ||
+            inFlightDeletedOrderIdsRef.current.has(rawOrd.id)
+          ) {
+            continue;
+          }
+          const normalized: OrderRecord = {
+            ...rawOrd,
+            status: normalizeOrderStatus(rawOrd.status),
+            priceBdt: Number(rawOrd.priceBdt) || 0,
+            robuxAmount: Number(rawOrd.robuxAmount) || 0,
+            paymentVerified: Boolean(rawOrd.paymentVerified),
+          };
+          markOrderIdPushed(normalized.id);
+          mergeCandidate(normalized);
+        }
+
+        const currentOrders =
+          syncEpochRef.current !== startEpoch ? loadOrders() : ordersRef.current;
+        for (const lo of currentOrders) {
+          if (deletedIds.has(lo.id) || inFlightDeletedOrderIdsRef.current.has(lo.id)) {
+            continue;
+          }
+          if (inFlightOrderIdsRef.current.has(lo.id) || !byId.has(lo.id)) {
+            mergeCandidate(lo);
+          } else if (byId.has(lo.id)) {
+            byId.set(lo.id, pickFresherOrder(lo, byId.get(lo.id)!));
+          }
+        }
+
+        const sorted = deduplicateSupersededWaitingOrders(
+          Array.from(byId.values()).sort(
+            (a, b) =>
+              new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          ),
+          isCloudConnectedRef.current
+        );
+        ordersRef.current = sorted;
+        setOrders(sorted);
+        saveOrders(sorted);
+      }
+    } catch {
+      // Ignore transient offline errors
+    } finally {
+      isFastSyncingOrdersRef.current = false;
+    }
+  }, [getAdminAuthHeaders]);
+
   useEffect(() => {
     void syncFromServer();
 
@@ -1966,6 +2193,9 @@ export default function App() {
 
     const handleFocus = () => {
       handleStorageChange();
+      if (sessionRef.current?.role === 'admin' && adminTokenRef.current) {
+        void syncOrdersFastFromServer();
+      }
       void syncFromServer();
     };
 
@@ -1975,7 +2205,7 @@ export default function App() {
       window.removeEventListener('storage', handleStorageChange);
       window.removeEventListener('focus', handleFocus);
     };
-  }, [syncFromServer]);
+  }, [syncFromServer, syncOrdersFastFromServer]);
 
   useEffect(() => {
     if (session) {
@@ -1985,10 +2215,170 @@ export default function App() {
       () => {
         void syncFromServer();
       },
-      session ? 5000 : 10000
+      isAdmin ? 8000 : session ? 5000 : 10000
     );
     return () => window.clearInterval(poll);
-  }, [session, syncFromServer]);
+  }, [session, isAdmin, syncFromServer]);
+
+  // Real-time Admin Push Stream (SSE + BroadcastChannel + 2s lightweight /api/orders/live polling)
+  useEffect(() => {
+    if (!isAdmin || !adminToken) return;
+
+    void syncOrdersFastFromServer();
+
+    // 1. Instant same-browser tab/window channel
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        bc = new BroadcastChannel(LIVE_SYNC_CHANNEL_NAME);
+        bc.onmessage = (event: MessageEvent<LiveSyncMessage>) => {
+          const msg = event.data;
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'order_upsert' && msg.order) {
+            applyLiveOrderUpsert(msg.order);
+          } else if (msg.type === 'order_deleted' && msg.id) {
+            applyLiveOrderDeleted(msg.id);
+          } else if (msg.type === 'user_upsert' && msg.user) {
+            applyLiveUserUpsert(msg.user);
+          }
+        };
+      } catch {
+        bc = null;
+      }
+    }
+
+    // 2. Real-time Express SSE stream authenticated with Bearer header (gracefully skips on serverless)
+    let cancelled = false;
+    let activeAbort: AbortController | null = null;
+    let reconnectTimer: number | null = null;
+    let reconnectDelayMs = 1000;
+
+    const dispatchSseEvent = (eventType: string, rawData: string) => {
+      if (!rawData) return;
+      try {
+        const parsed = JSON.parse(rawData) as {
+          order?: OrderRecord;
+          id?: string;
+          deletedOrderIds?: string[];
+          entry?: VerifiedPaymentRecord;
+          user?: RegisteredUser;
+        };
+        if (eventType === 'order_upsert' && parsed.order) {
+          applyLiveOrderUpsert(parsed.order);
+        } else if (eventType === 'order_deleted' && parsed.id) {
+          if (Array.isArray(parsed.deletedOrderIds)) {
+            markOrderIdsDeleted(parsed.deletedOrderIds);
+          }
+          applyLiveOrderDeleted(parsed.id);
+        } else if (eventType === 'payment_upsert' && parsed.entry) {
+          setVerifiedPayments((prev) =>
+            mergeVerifiedPaymentLists(
+              [parsed.entry!],
+              prev,
+              inFlightDeletedPaymentIdsRef.current
+            )
+          );
+        } else if (eventType === 'user_upsert' && parsed.user) {
+          applyLiveUserUpsert(parsed.user);
+        }
+      } catch {
+        // Ignore malformed SSE payload
+      }
+    };
+
+    const connectSseStream = async () => {
+      if (cancelled || !adminTokenRef.current) return;
+      activeAbort = new AbortController();
+      try {
+        const res = await fetch('/api/admin/events', {
+          method: 'GET',
+          headers: {
+            Accept: 'text/event-stream',
+            Authorization: `Bearer ${adminTokenRef.current}`,
+          },
+          cache: 'no-store',
+          signal: activeAbort.signal,
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !res.body || !contentType.includes('text/event-stream')) {
+          return; // Serverless environment uses 2s fast /api/orders/live + Firestore realtime
+        }
+        reconnectDelayMs = 1000;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!cancelled) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+          let sepIdx = buffer.indexOf('\n\n');
+          while (sepIdx !== -1) {
+            const rawBlock = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            let eventType = 'message';
+            const dataLines: string[] = [];
+            for (const line of rawBlock.split('\n')) {
+              if (!line || line.startsWith(':')) continue;
+              if (line.startsWith('event:')) {
+                eventType = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trim());
+              }
+            }
+            if (dataLines.length > 0) {
+              dispatchSseEvent(eventType, dataLines.join('\n'));
+            }
+            sepIdx = buffer.indexOf('\n\n');
+          }
+        }
+      } catch {
+        // Reconnect below unless unmounted
+      }
+      if (!cancelled) {
+        reconnectTimer = window.setTimeout(() => {
+          reconnectDelayMs = Math.min(5000, reconnectDelayMs * 2);
+          void connectSseStream();
+        }, reconnectDelayMs);
+      }
+    };
+
+    void connectSseStream();
+
+    // 3. Ultra-fast 2s lightweight /api/orders/live sync while Admin tab is active
+    const fastPoll = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') {
+        void syncOrdersFastFromServer();
+      }
+    }, 2000);
+
+    const onWakeSync = () => {
+      if (document.visibilityState === 'visible') {
+        void syncOrdersFastFromServer();
+      }
+    };
+    window.addEventListener('focus', onWakeSync);
+    document.addEventListener('visibilitychange', onWakeSync);
+
+    return () => {
+      cancelled = true;
+      activeAbort?.abort();
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      window.clearInterval(fastPoll);
+      window.removeEventListener('focus', onWakeSync);
+      document.removeEventListener('visibilitychange', onWakeSync);
+      bc?.close();
+    };
+  }, [
+    isAdmin,
+    adminToken,
+    syncOrdersFastFromServer,
+    applyLiveOrderUpsert,
+    applyLiveOrderDeleted,
+    applyLiveUserUpsert,
+  ]);
 
   // Cloud Firestore real-time persistence subscriptions (Cloud-first merge, never overwrite newer Cloud state with cold device defaults)
   const syncAllToFirestore = useCallback(async () => {
@@ -3076,6 +3466,7 @@ export default function App() {
       authMethod: cleanUser.authMethod || 'email',
       isAdminMode: isCloudConnectedRef.current,
     }).catch(() => {});
+    broadcastLiveSyncMessage({ type: 'user_upsert', user: cleanUser });
     void syncFromServer();
     if (pendingCheckoutAfterAuth || openCheckoutAfter) {
       setPendingCheckoutAfterAuth(false);
@@ -3116,6 +3507,7 @@ export default function App() {
       authMethod: stampedNewUser.authMethod || 'email',
       isAdminMode: isCloudConnectedRef.current,
     }).catch(() => {});
+    broadcastLiveSyncMessage({ type: 'user_upsert', user: stampedNewUser });
     void syncFromServer();
     if (pendingCheckoutAfterAuth) {
       setPendingCheckoutAfterAuth(false);
@@ -4325,6 +4717,7 @@ export default function App() {
         : [savedOrder, ...orders.filter((o) => o.id !== savedOrder.id)];
       setOrders(nextOrders);
       saveOrders(nextOrders);
+      broadcastLiveSyncMessage({ type: 'order_upsert', order: savedOrder });
 
       setOrderReceipt({
         orderId: savedOrder.orderNumber,
@@ -4339,26 +4732,6 @@ export default function App() {
         existingWaiting && savedOrder.id === existingWaiting.id
           ? 'update'
           : 'create';
-      try {
-        const cloudDocId = await upsertStoreOrder(savedOrder, {
-          isAdminMode: isCloudConnectedRef.current,
-          mode: writeMode,
-        });
-        dequeuePendingCloudOrder(savedOrder.id);
-        if (cloudDocId) markOrderIdPushed(cloudDocId);
-      } catch (err) {
-        console.warn('Cloud order write warning:', err);
-        enqueuePendingCloudOrder(savedOrder);
-      }
-
-      if (
-        isCloudConnectedRef.current &&
-        (savedOrder.status === 'Pending' ||
-          savedOrder.status === 'Approved' ||
-          savedOrder.status === 'Completed')
-      ) {
-        void upsertPublicFeedItem(savedOrder).catch(() => {});
-      }
 
       const hasVerifiedFirebaseOwner =
         isCloudConnectedRef.current ||
@@ -4367,34 +4740,63 @@ export default function App() {
             firebaseUserRef.current.email?.toLowerCase() ===
               savedOrder.userEmail.toLowerCase()
         );
-      if (hasVerifiedFirebaseOwner) {
-        const normMethod: 'Nagad' | 'Rocket' | 'bKash' =
-          methodLabel.toLowerCase().includes('rocket')
-            ? 'Rocket'
-            : methodLabel.toLowerCase().includes('bkash')
-            ? 'bKash'
-            : 'Nagad';
-        await reserveUniqueTrxIdInFirestore(
-          {
-            trxId: submitData.normalizedTrxId || cleanTrxId,
-            method: normMethod,
-            orderId: savedOrder.id,
-            orderNumber: savedOrder.orderNumber,
-            userEmail: savedOrder.userEmail,
-            amountBdt: savedOrder.priceBdt,
-            status: submitData.flagged
-              ? 'flagged_mismatch'
-              : submitData.verified
-              ? 'verified_approved'
-              : 'reserved_pending',
-            usedAt: savedOrder.confirmedAt || savedOrder.createdAt,
-          },
-          isCloudConnectedRef.current
-        ).catch((err) => {
-          console.warn('Cloud TrxID reservation warning:', err);
-        });
+
+      const normMethod: 'Nagad' | 'Rocket' | 'bKash' =
+        methodLabel.toLowerCase().includes('rocket')
+          ? 'Rocket'
+          : methodLabel.toLowerCase().includes('bkash')
+          ? 'bKash'
+          : 'Nagad';
+
+      const parallelCloudWrites: Promise<unknown>[] = [
+        upsertStoreOrder(savedOrder, {
+          isAdminMode: isCloudConnectedRef.current,
+          mode: writeMode,
+        })
+          .then((cloudDocId) => {
+            dequeuePendingCloudOrder(savedOrder.id);
+            if (cloudDocId) markOrderIdPushed(cloudDocId);
+          })
+          .catch((err) => {
+            console.warn('Cloud order write warning:', err);
+            enqueuePendingCloudOrder(savedOrder);
+          }),
+      ];
+
+      if (
+        isCloudConnectedRef.current &&
+        (savedOrder.status === 'Pending' ||
+          savedOrder.status === 'Approved' ||
+          savedOrder.status === 'Completed')
+      ) {
+        parallelCloudWrites.push(upsertPublicFeedItem(savedOrder).catch(() => {}));
       }
 
+      if (hasVerifiedFirebaseOwner) {
+        parallelCloudWrites.push(
+          reserveUniqueTrxIdInFirestore(
+            {
+              trxId: submitData.normalizedTrxId || cleanTrxId,
+              method: normMethod,
+              orderId: savedOrder.id,
+              orderNumber: savedOrder.orderNumber,
+              userEmail: savedOrder.userEmail,
+              amountBdt: savedOrder.priceBdt,
+              status: submitData.flagged
+                ? 'flagged_mismatch'
+                : submitData.verified
+                ? 'verified_approved'
+                : 'reserved_pending',
+              usedAt: savedOrder.confirmedAt || savedOrder.createdAt,
+            },
+            isCloudConnectedRef.current
+          ).catch((err) => {
+            console.warn('Cloud TrxID reservation warning:', err);
+          })
+        );
+      }
+
+      void Promise.allSettled(parallelCloudWrites);
       void syncFromServer();
     } catch {
       setPaymentError(
@@ -4696,6 +5098,7 @@ export default function App() {
               onAddVerifiedPayment={handleAddVerifiedPayment}
               onDeleteVerifiedPayment={(id) => void handleDeleteVerifiedPayment(id)}
               onRefreshOrders={() => {
+                void syncOrdersFastFromServer();
                 void syncFromServer();
                 if (isCloudConnectedRef.current) void refreshOrdersFromCloud();
               }}
