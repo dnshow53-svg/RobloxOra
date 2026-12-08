@@ -1,6 +1,36 @@
 import crypto from 'node:crypto';
 import nodemailer from 'nodemailer';
 
+const BRAND_LOGO_FILENAME = '1796620573028_e1658ba0.jpg';
+const DEFAULT_PUBLIC_ORIGIN = 'https://robux-ora.vercel.app';
+
+function resolvePublicOriginUrl(originUrl) {
+  const candidates = [
+    originUrl,
+    process.env.APP_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : '',
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+    DEFAULT_PUBLIC_ORIGIN,
+  ];
+
+  for (const candidate of candidates) {
+    const raw = String(candidate || '').trim().replace(/\/+$/, '');
+    if (!raw || raw === 'MY_APP_URL') continue;
+    if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(raw)) continue;
+    if (/^https?:\/\/[a-z0-9.-]+(:\d+)?$/i.test(raw)) {
+      return raw.replace(/^http:\/\//i, 'https://');
+    }
+  }
+
+  return DEFAULT_PUBLIC_ORIGIN;
+}
+
+function resolveLogoImgSrc(originUrl) {
+  return `${resolvePublicOriginUrl(originUrl)}/assets/aistudio/${BRAND_LOGO_FILENAME}`;
+}
+
 function escapeHtml(raw) {
   return String(raw || '')
     .replace(/&/g, '&amp;')
@@ -10,7 +40,22 @@ function escapeHtml(raw) {
     .replace(/'/g, '&#39;');
 }
 
-function buildWelcomeEmailContent({ name, email }) {
+function buildBrandHeaderHtml(logoSrc) {
+  const safeSrc = escapeHtml(logoSrc);
+  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 18px 0;">
+      <tr>
+        <td style="vertical-align:middle;padding-right:12px;">
+          <img src="${safeSrc}" alt="RobuxOra Logo" width="52" height="52" style="display:block;width:52px;height:52px;border-radius:50%;object-fit:cover;border:2px solid #e5e7eb;background-color:#ffffff;" />
+        </td>
+        <td style="vertical-align:middle;">
+          <div style="font-size:17px;font-weight:700;line-height:1.2;color:#111827;">RobuxOra</div>
+          <div style="font-size:12px;line-height:1.3;color:#6d28d9;font-weight:600;">Official Account Security</div>
+        </td>
+      </tr>
+    </table>`;
+}
+
+function buildWelcomeEmailContent({ name, email, logoSrc }) {
   const safeName = String(name || 'Friend').trim() || 'Friend';
   const escapedName = escapeHtml(safeName);
   const escapedEmail = escapeHtml(email);
@@ -34,8 +79,8 @@ function buildWelcomeEmailContent({ name, email }) {
   <title>Big Congratulations! Welcome to RobuxOra</title>
 </head>
 <body style="margin:0;padding:24px 16px;background-color:#ffffff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111827;">
-  <div style="max-width:520px;margin:0 auto;border:1px solid #e5e7eb;border-radius:10px;padding:28px;">
-    <div style="font-size:15px;font-weight:700;color:#6d28d9;margin-bottom:14px;">RobuxOra</div>
+  <div style="max-width:520px;margin:0 auto;border:1px solid #e5e7eb;border-radius:12px;padding:28px;">
+    ${buildBrandHeaderHtml(logoSrc)}
     <h1 style="margin:0 0 12px 0;font-size:22px;line-height:1.3;color:#111827;">Big Congratulations, ${escapedName}!</h1>
     <p style="margin:0 0 14px 0;font-size:15px;line-height:1.6;color:#374151;">
       Your account has been created in <strong>RobuxOra</strong> with <strong>${escapedEmail}</strong>.
@@ -53,7 +98,7 @@ function buildWelcomeEmailContent({ name, email }) {
   return { subject, text, html };
 }
 
-function buildOtpEmailContent({ name, code }) {
+function buildOtpEmailContent({ name, code, logoSrc }) {
   const safeName = String(name || 'there').trim() || 'there';
   const safeCode = String(code || '').trim();
   const escapedName = escapeHtml(safeName);
@@ -65,7 +110,7 @@ function buildOtpEmailContent({ name, code }) {
     '',
     `Your RobuxOra Gmail verification code is: ${safeCode}`,
     '',
-    'This code expires in 10 minutes. Enter it on RobuxOra to continue creating your account.',
+    'This code expires in 10 minutes. Enter it on RobuxOra to finish creating your account.',
     '',
     'RobuxOra Team',
   ].join('\n');
@@ -78,8 +123,8 @@ function buildOtpEmailContent({ name, code }) {
   <title>RobuxOra Verification Code</title>
 </head>
 <body style="margin:0;padding:24px 16px;background-color:#ffffff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111827;">
-  <div style="max-width:520px;margin:0 auto;border:1px solid #e5e7eb;border-radius:10px;padding:28px;">
-    <div style="font-size:15px;font-weight:700;color:#6d28d9;margin-bottom:14px;">RobuxOra</div>
+  <div style="max-width:520px;margin:0 auto;border:1px solid #e5e7eb;border-radius:12px;padding:28px;">
+    ${buildBrandHeaderHtml(logoSrc)}
     <p style="margin:0 0 12px 0;font-size:15px;line-height:1.6;color:#111827;">Hello ${escapedName},</p>
     <p style="margin:0 0 14px 0;font-size:15px;line-height:1.6;color:#374151;">
       Use this verification code to confirm your Gmail on RobuxOra:
@@ -205,11 +250,14 @@ async function deliverDirectEmail({ to, subject, text, html }) {
 export async function sendAccountCreatedWelcomeEmail({
   email,
   name,
+  originUrl,
 }) {
   const cleanTo = String(email || '').trim().toLowerCase();
+  const logoSrc = resolveLogoImgSrc(originUrl);
   const { subject, text, html } = buildWelcomeEmailContent({
     name,
     email: cleanTo,
+    logoSrc,
   });
   return deliverDirectEmail({ to: cleanTo, subject, text, html });
 }
@@ -218,11 +266,14 @@ export async function sendGmailOtpVerificationEmail({
   email,
   name,
   code,
+  originUrl,
 }) {
   const cleanTo = String(email || '').trim().toLowerCase();
+  const logoSrc = resolveLogoImgSrc(originUrl);
   const { subject, text, html } = buildOtpEmailContent({
     name,
     code,
+    logoSrc,
   });
   return deliverDirectEmail({ to: cleanTo, subject, text, html });
 }

@@ -14,6 +14,7 @@ export function sendGmailOtpVerificationEmail(params: {
   email: string;
   name?: string;
   code: string;
+  originUrl?: string;
 }): Promise<{
   sent: boolean;
   skipped?: boolean;

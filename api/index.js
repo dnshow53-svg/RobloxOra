@@ -45,7 +45,6 @@ import {
   verifyEmailProofToken,
   verifyFirebaseAdminIdToken,
   verifyFirebaseGoogleIdToken,
-  verifyFirebasePhoneIdToken,
   verifyWebhookRequest,
   withPaymentLock,
 } from './_paymentSecurity.js';
@@ -1842,25 +1841,26 @@ export default async function handler(req, res) {
         return;
       }
       const otpCode = String(crypto.randomInt(100000, 1000000));
+      const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+      const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'robuxora.vercel.app').split(',')[0].trim();
       const mailResult = await sendGmailOtpVerificationEmail({
         email: cleanEmail,
         name: cleanName,
         code: otpCode,
+        originUrl: `${proto}://${host}`,
       });
       if (!mailResult.sent) {
         if (mailResult.skipped) {
           res.status(503).json({
             ok: false,
             code: 'EMAIL_SERVICE_UNCONFIGURED',
-            error:
-              'Gmail code email server is not configured yet. Please verify your Gmail instantly with "Verify Gmail with Google" below.',
+            error: 'Gmail code email server is not configured yet.',
           });
           return;
         }
         res.status(502).json({
           ok: false,
-          error:
-            'Could not send verification code to your Gmail right now. Please try again or use "Verify Gmail with Google" below.',
+          error: 'Could not send verification code to your Gmail right now. Please try again.',
         });
         return;
       }
@@ -2153,36 +2153,11 @@ export default async function handler(req, res) {
 
       const emailProofToken =
         typeof body.emailVerificationToken === 'string' ? body.emailVerificationToken.trim() : '';
-      const googleEmailIdToken =
-        typeof body.googleEmailIdToken === 'string' ? body.googleEmailIdToken.trim() : '';
-
-      let emailVerified = false;
-      let signupMethod = 'email';
-      if (emailProofToken && verifyEmailProofToken(emailProofToken, cleanEmail)) {
-        emailVerified = true;
-      } else if (googleEmailIdToken) {
-        const gPayload = await verifyFirebaseGoogleIdToken(googleEmailIdToken).catch(() => null);
-        if (gPayload && String(gPayload.email || '').trim().toLowerCase() === cleanEmail) {
-          emailVerified = true;
-          signupMethod = 'google';
-        }
-      }
-      if (!emailVerified) {
-        res.status(400).json({ error: 'Please complete Gmail verification before creating your account.' });
+      if (!emailProofToken || !verifyEmailProofToken(emailProofToken, cleanEmail)) {
+        res.status(400).json({ error: 'Please verify your Gmail using the 6-digit verification code before creating your account.' });
         return;
       }
-
-      const phoneFirebaseIdToken =
-        typeof body.phoneFirebaseIdToken === 'string' ? body.phoneFirebaseIdToken.trim() : '';
-      const phonePayload = phoneFirebaseIdToken
-        ? await verifyFirebasePhoneIdToken(phoneFirebaseIdToken).catch(() => null)
-        : null;
-      if (!phonePayload || String(phonePayload.phone_number || '').trim() !== normalizedE164Phone) {
-        res.status(400).json({
-          error: 'Please verify your mobile number using the SMS OTP sent to your Messages app.',
-        });
-        return;
-      }
+      const signupMethod = 'email';
 
       const rawAvatar = typeof body.avatar === 'string' ? body.avatar.trim() : '';
       if (rawAvatar && !isSafeImageUrl(rawAvatar)) {
@@ -2207,7 +2182,7 @@ export default async function handler(req, res) {
         avatar: cleanAvatar,
         authMethod: signupMethod,
         emailVerified: true,
-        phoneVerified: true,
+        phoneVerified: false,
         lastSignedInAt: createdAtIso,
         welcomeEmailSent: false,
         verificationTimer: cleanTimer,
