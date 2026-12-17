@@ -1895,6 +1895,87 @@ export default async function handler(req, res) {
       return;
     }
 
+    if (parts.length === 3 && parts[1] === 'forgot-password' && parts[2] === 'send' && method === 'POST') {
+      const clientIp = getClientIp(req);
+      const rate = checkRateLimit(`forgot-send:${clientIp}`, 8, 15 * 60 * 1000);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({ error: `Too many requests. Please wait ${rate.retryAfterSec} seconds.` });
+        return;
+      }
+      const cleanEmail = String(body.email || '').trim().toLowerCase();
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        res.status(400).json({ error: 'Please enter a valid Gmail address.' });
+        return;
+      }
+      const existingUser = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
+      if (!existingUser) {
+        res.status(404).json({ error: 'No account found with this Gmail address. Please check or create an account.' });
+        return;
+      }
+      const otpCode = String(crypto.randomInt(100000, 1000000));
+      const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+      const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'robuxora.vercel.app').split(',')[0].trim();
+      const mailResult = await sendGmailOtpVerificationEmail({
+        email: cleanEmail,
+        name: existingUser.name,
+        code: otpCode,
+        originUrl: `${proto}://${host}`,
+      });
+      if (!mailResult.sent) {
+        if (mailResult.skipped) {
+          res.status(503).json({ ok: false, error: 'Email service unconfigured.' });
+          return;
+        }
+        res.status(502).json({ ok: false, error: 'Could not send verification code right now. Please try again.' });
+        return;
+      }
+      const challengeToken = createEmailOtpChallengeToken(cleanEmail, otpCode);
+      res.status(200).json({ ok: true, challengeToken, expiresInSec: 600 });
+      return;
+    }
+
+    if (parts.length === 3 && parts[1] === 'forgot-password' && parts[2] === 'reset' && method === 'POST') {
+      const clientIp = getClientIp(req);
+      const rate = checkRateLimit(`forgot-reset:${clientIp}`, 10, 15 * 60 * 1000);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({ error: `Too many attempts. Please wait ${rate.retryAfterSec} seconds.` });
+        return;
+      }
+      const cleanEmail = String(body.email || '').trim().toLowerCase();
+      const cleanOtp = String(body.otp || '').trim().replace(/\s+/g, '');
+      const challengeToken = typeof body.challengeToken === 'string' ? body.challengeToken.trim() : '';
+      const newPassword = String(body.newPassword || '');
+
+      if (!cleanEmail || !newPassword || newPassword.length < 4) {
+        res.status(400).json({ error: 'Please provide a valid Gmail and new password (minimum 4 characters).' });
+        return;
+      }
+      if (!verifyEmailOtpChallenge(cleanEmail, cleanOtp, challengeToken)) {
+        res.status(400).json({ error: 'Invalid or expired verification code. Please request a new code.' });
+        return;
+      }
+
+      const userIndex = store.users.findIndex((u) => u.email.toLowerCase() === cleanEmail);
+      if (userIndex === -1) {
+        res.status(404).json({ error: 'User account not found.' });
+        return;
+      }
+
+      const targetUser = store.users[userIndex];
+      const updatedUser = {
+        ...targetUser,
+        password: hashCustomerPassword(newPassword),
+        updatedAtMs: Date.now(),
+      };
+      store.users = store.users.map((u, i) => (i === userIndex ? updatedUser : u));
+      await writeStoreAsync(store);
+
+      res.status(200).json({ ok: true, message: 'Password reset successfully. You can now sign in with your new password.' });
+      return;
+    }
+
     if (parts.length === 2 && parts[1] === 'check-google-signup' && method === 'POST') {
       const clientIp = getClientIp(req);
       const rate = checkRateLimit(`google-signup-check:${clientIp}`, 15, 15 * 60 * 1000);

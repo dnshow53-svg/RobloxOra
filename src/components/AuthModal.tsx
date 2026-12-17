@@ -25,8 +25,9 @@ import { signInCustomerWithGoogle } from '../firebase';
 import { detectAndValidatePhone } from '../utils/phoneDetect';
 import { BrandShardLogo } from './RobuxIcon';
 
-export type AuthModalMode = 'signin' | 'signup' | 'admin';
+export type AuthModalMode = 'signin' | 'signup' | 'admin' | 'forgot';
 type SignupStep = 'details' | 'email_otp';
+type ForgotStep = 'email' | 'otp' | 'new_password';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -71,6 +72,14 @@ export function AuthModal({
   const [isSendingEmailOtp, setIsSendingEmailOtp] = useState(false);
   const [isVerifyingEmailOtp, setIsVerifyingEmailOtp] = useState(false);
   const [isSubmittingSignUp, setIsSubmittingSignUp] = useState(false);
+
+  // Forgot Password state
+  const [forgotStep, setForgotStep] = useState<ForgotStep>('email');
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotChallengeToken, setForgotChallengeToken] = useState('');
+  const [forgotOtpInput, setForgotOtpInput] = useState('');
+  const [forgotNewPassword, setForgotNewPassword] = useState('');
+  const [isSubmittingForgot, setIsSubmittingForgot] = useState(false);
 
   // Admin fields + 2-strike Danger Alarm
   const [adminEmail, setAdminEmail] = useState('');
@@ -215,6 +224,11 @@ export function AuthModal({
       setSignupStep('details');
       setEmailChallengeToken('');
       setEmailOtpInput('');
+      setForgotStep('email');
+      setForgotEmail('');
+      setForgotChallengeToken('');
+      setForgotOtpInput('');
+      setForgotNewPassword('');
     }
   }, [isOpen, initialMode]);
 
@@ -252,6 +266,105 @@ export function AuthModal({
     setSignupStep('details');
     setEmailChallengeToken('');
     setEmailOtpInput('');
+    setForgotStep('email');
+    setForgotEmail('');
+    setForgotChallengeToken('');
+    setForgotOtpInput('');
+    setForgotNewPassword('');
+  };
+
+  const handleSendForgotOtp = async (e: FormEvent) => {
+    e.preventDefault();
+    if (isSubmittingForgot) return;
+    const cleanEmail = forgotEmail.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Please enter a valid Gmail address.');
+      return;
+    }
+
+    setIsSubmittingForgot(true);
+    setError(null);
+    setStatusNotice(null);
+    try {
+      const res = await fetch('/api/auth/forgot-password/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        challengeToken?: string;
+        error?: string;
+      } | null;
+
+      if (!res.ok || !data?.ok || !data.challengeToken) {
+        setError(data?.error || 'Could not send verification code. Please check your email and try again.');
+        return;
+      }
+
+      setForgotChallengeToken(data.challengeToken);
+      setForgotStep('otp');
+      setStatusNotice(`Verification code sent to ${cleanEmail}. Enter the 6-digit code below.`);
+    } catch {
+      setError('Unable to reach server for password recovery.');
+    } finally {
+      setIsSubmittingForgot(false);
+    }
+  };
+
+  const handleVerifyForgotOtpAndShowNewPassword = (e: FormEvent) => {
+    e.preventDefault();
+    if (forgotOtpInput.replace(/[^\d]/g, '').slice(0, 6).length !== 6) {
+      setError('Please enter the valid 6-digit code.');
+      return;
+    }
+    setError(null);
+    setStatusNotice('Code confirmed! Now set your new password below.');
+    setForgotStep('new_password');
+  };
+
+  const handleResetPasswordSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (isSubmittingForgot) return;
+    const cleanEmail = forgotEmail.trim().toLowerCase();
+    const cleanOtp = forgotOtpInput.replace(/[^\d]/g, '').slice(0, 6);
+    if (forgotNewPassword.length < 4) {
+      setError('New password must be at least 4 characters.');
+      return;
+    }
+
+    setIsSubmittingForgot(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/auth/forgot-password/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: cleanEmail,
+          otp: cleanOtp,
+          challengeToken: forgotChallengeToken,
+          newPassword: forgotNewPassword,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+      } | null;
+
+      if (!res.ok || !data?.ok) {
+        setError(data?.error || 'Could not reset password. Please try again.');
+        return;
+      }
+
+      setStatusNotice(data.message || 'Password reset successfully! You can now sign in.');
+      setLoginEmail(cleanEmail);
+      switchMode('signin');
+    } catch {
+      setError('Unable to reach server to update password.');
+    } finally {
+      setIsSubmittingForgot(false);
+    }
   };
 
   const handleUserSignInSubmit = async (e: FormEvent) => {
@@ -899,17 +1012,164 @@ export function AuthModal({
                           {isSubmittingUserLogin ? 'Signing In...' : 'Sign In'}
                         </button>
 
-                        <div className="text-center pt-1">
+                        <div className="flex items-center justify-between text-xs pt-1">
+                          <button
+                            type="button"
+                            onClick={() => switchMode('forgot')}
+                            className="font-medium text-violet-300 hover:text-violet-200 transition-colors"
+                          >
+                            Forgot Password?
+                          </button>
                           <button
                             type="button"
                             onClick={() => switchMode('signup')}
-                            className="inline-flex items-center gap-1.5 text-sm font-medium text-amber-300 hover:text-amber-200 transition-colors"
+                            className="inline-flex items-center gap-1.5 font-medium text-amber-300 hover:text-amber-200 transition-colors"
                           >
                             <UserPlus className="w-4 h-4 shrink-0" aria-hidden="true" />
-                            <span>New customer? Create an Account</span>
+                            <span>Create an Account</span>
                           </button>
                         </div>
                       </form>
+                    </div>
+                  )}
+
+                  {/* FORGOT PASSWORD PANEL */}
+                  {mode === 'forgot' && (
+                    <div className="rounded-2xl bg-[#110F1B] border border-white/10 p-6 sm:p-8 space-y-5 shadow-xl">
+                      {forgotStep === 'email' && (
+                        <form onSubmit={(e) => void handleSendForgotOtp(e)} className="space-y-4">
+                          <div>
+                            <label htmlFor="forgot-email" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                              Enter your registered Gmail
+                            </label>
+                            <input
+                              id="forgot-email"
+                              type="email"
+                              required
+                              value={forgotEmail}
+                              onChange={(e) => setForgotEmail(e.target.value)}
+                              placeholder="you@gmail.com"
+                              className="w-full min-h-[48px] rounded-xl bg-[#0A090F] border border-white/10 px-4 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#764AF1] focus:ring-1 focus:ring-[#764AF1]"
+                            />
+                          </div>
+                          <button
+                            type="submit"
+                            disabled={isSubmittingForgot}
+                            className="w-full min-h-[48px] rounded-full bg-[#764AF1] px-5 py-3 text-sm font-semibold text-white hover:bg-[#855DF7] transition-colors disabled:opacity-60"
+                          >
+                            {isSubmittingForgot ? 'Sending Code...' : 'Send Verification Code'}
+                          </button>
+                          <div className="text-center pt-1">
+                            <button
+                              type="button"
+                              onClick={() => switchMode('signin')}
+                              className="text-xs font-medium text-zinc-400 hover:text-zinc-200 transition-colors"
+                            >
+                              Remember your password? Sign In
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {forgotStep === 'otp' && (
+                        <form onSubmit={(e) => handleVerifyForgotOtpAndShowNewPassword(e)} className="space-y-5">
+                          <div className="rounded-xl bg-[#161422] border border-white/10 p-4 space-y-1.5">
+                            <div className="text-xs font-semibold text-zinc-200">
+                              Verification Code Sent
+                            </div>
+                            <p className="text-xs text-zinc-400">
+                              Enter the 6-digit code sent to <span className="font-mono text-zinc-200">{forgotEmail}</span>.
+                            </p>
+                          </div>
+                          <div>
+                            <div className="flex items-center justify-between mb-1.5">
+                              <label htmlFor="forgot-otp-code" className="block text-xs font-medium text-zinc-300">
+                                6-Digit Code
+                              </label>
+                            </div>
+                            <input
+                              id="forgot-otp-code"
+                              type="text"
+                              inputMode="numeric"
+                              autoComplete="one-time-code"
+                              maxLength={6}
+                              required
+                              value={forgotOtpInput}
+                              onChange={(e) =>
+                                setForgotOtpInput(e.target.value.replace(/[^\d]/g, '').slice(0, 6))
+                              }
+                              placeholder="Enter 6-digit code"
+                              className="w-full min-h-[50px] rounded-xl bg-[#0A090F] border border-white/15 px-4 py-2.5 text-center font-mono text-lg tracking-[0.35em] text-zinc-100 placeholder:text-zinc-500 placeholder:tracking-normal placeholder:text-sm focus:outline-none focus:border-[#764AF1] focus:ring-1 focus:ring-[#764AF1]"
+                            />
+                          </div>
+                          <button
+                            type="submit"
+                            className="w-full min-h-[48px] rounded-full bg-[#764AF1] px-5 py-3 text-sm font-semibold text-white hover:bg-[#855DF7] transition-colors"
+                          >
+                            Verify Code &amp; Continue
+                          </button>
+                          <div className="flex items-center justify-between text-xs pt-1">
+                            <button
+                              type="button"
+                              onClick={() => setForgotStep('email')}
+                              className="text-zinc-400 hover:text-zinc-200"
+                            >
+                              Change Email
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSubmittingForgot}
+                              onClick={(e) => void handleSendForgotOtp(e)}
+                              className="font-semibold text-violet-300 hover:text-violet-200 disabled:opacity-50"
+                            >
+                              Resend Code
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {forgotStep === 'new_password' && (
+                        <form onSubmit={(e) => void handleResetPasswordSubmit(e)} className="space-y-4">
+                          <div className="rounded-xl bg-[#161422] border border-emerald-500/30 p-4 space-y-1.5">
+                            <div className="text-xs font-semibold text-emerald-400">
+                              Gmail Verified Successfully
+                            </div>
+                            <p className="text-xs text-zinc-400">
+                              Now enter your new password for <span className="font-mono text-zinc-200">{forgotEmail}</span>.
+                            </p>
+                          </div>
+                          <div>
+                            <label htmlFor="forgot-new-password" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                              New Password
+                            </label>
+                            <input
+                              id="forgot-new-password"
+                              type="password"
+                              required
+                              value={forgotNewPassword}
+                              onChange={(e) => setForgotNewPassword(e.target.value)}
+                              placeholder="Minimum 4 characters"
+                              className="w-full min-h-[48px] rounded-xl bg-[#0A090F] border border-white/10 px-4 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#764AF1] focus:ring-1 focus:ring-[#764AF1]"
+                            />
+                          </div>
+                          <button
+                            type="submit"
+                            disabled={isSubmittingForgot}
+                            className="w-full min-h-[48px] rounded-full bg-[#764AF1] px-5 py-3 text-sm font-semibold text-white hover:bg-[#855DF7] transition-colors disabled:opacity-60"
+                          >
+                            {isSubmittingForgot ? 'Updating Password...' : 'Reset &amp; Set New Password'}
+                          </button>
+                          <div className="text-center pt-1">
+                            <button
+                              type="button"
+                              onClick={() => switchMode('signin')}
+                              className="text-xs font-medium text-zinc-400 hover:text-zinc-200 transition-colors"
+                            >
+                              Back to Sign In
+                            </button>
+                          </div>
+                        </form>
+                      )}
                     </div>
                   )}
 

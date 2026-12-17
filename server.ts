@@ -2260,6 +2260,97 @@ export async function startServer() {
     res.json({ ok: true, emailVerificationToken });
   });
 
+  // Forgot Password: Send OTP code to registered customer email
+  app.post('/api/auth/forgot-password/send', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const rate = checkRateLimit(`forgot-send:${clientIp}`, 8, 15 * 60 * 1000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({ error: `Too many requests. Please wait ${rate.retryAfterSec} seconds.` });
+      return;
+    }
+
+    store = ensureStoreFile();
+    const body = req.body as { email?: unknown };
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'Please enter a valid Gmail address.' });
+      return;
+    }
+
+    const existingUser = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
+    if (!existingUser) {
+      res.status(404).json({ error: 'No account found with this Gmail address. Please check or create an account.' });
+      return;
+    }
+
+    const otpCode = String(crypto.randomInt(100000, 1000000));
+    const originUrl = `${req.protocol}://${req.get('host') || 'robuxora.vercel.app'}`;
+    const mailResult = await sendGmailOtpVerificationEmail({
+      email: cleanEmail,
+      name: existingUser.name,
+      code: otpCode,
+      originUrl,
+    });
+    if (!mailResult.sent) {
+      if (mailResult.skipped) {
+        res.status(503).json({ ok: false, error: 'Email service unconfigured.' });
+        return;
+      }
+      res.status(502).json({ ok: false, error: 'Could not send verification code right now. Please try again.' });
+      return;
+    }
+
+    const challengeToken = createEmailOtpChallengeToken(cleanEmail, otpCode);
+    res.json({ ok: true, challengeToken, expiresInSec: 600 });
+  });
+
+  // Forgot Password: Verify OTP and set new password
+  app.post('/api/auth/forgot-password/reset', (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const rate = checkRateLimit(`forgot-reset:${clientIp}`, 10, 15 * 60 * 1000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({ error: `Too many attempts. Please wait ${rate.retryAfterSec} seconds.` });
+      return;
+    }
+
+    store = ensureStoreFile();
+    const body = req.body as { email?: unknown; otp?: unknown; challengeToken?: unknown; newPassword?: unknown };
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    const cleanOtp = String(body.otp || '').trim().replace(/\s+/g, '');
+    const challengeToken = typeof body.challengeToken === 'string' ? body.challengeToken.trim() : '';
+    const newPassword = String(body.newPassword || '');
+
+    if (!cleanEmail || !newPassword || newPassword.length < 4) {
+      res.status(400).json({ error: 'Please provide a valid Gmail and new password (minimum 4 characters).' });
+      return;
+    }
+
+    if (!verifyEmailOtpChallenge(cleanEmail, cleanOtp, challengeToken)) {
+      res.status(400).json({ error: 'Invalid or expired verification code. Please request a new code.' });
+      return;
+    }
+
+    const userIndex = store.users.findIndex((u) => u.email.toLowerCase() === cleanEmail);
+    if (userIndex === -1) {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+
+    const targetUser = store.users[userIndex];
+    const updatedUser: StoreUser = {
+      ...targetUser,
+      password: hashCustomerPassword(newPassword),
+      updatedAtMs: Date.now(),
+    };
+    store.users = store.users.map((u, i) => (i === userIndex ? updatedUser : u));
+    writeStoreFile(store);
+
+    broadcastAdminEvent('user_upsert', { user: sanitizeUserForClient(updatedUser) });
+    res.json({ ok: true, message: 'Password reset successfully. You can now sign in with your new password.' });
+  });
+
   // Check Google account during Sign Up (existing user logs straight in with zero welcome email; new user continues to Phone SMS OTP)
   app.post('/api/auth/check-google-signup', async (req: Request, res: Response) => {
     const clientIp = getClientIp(req);
