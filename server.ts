@@ -2221,7 +2221,9 @@ export async function startServer() {
       }
       res.status(502).json({
         ok: false,
-        error: 'Could not send verification code to your Gmail right now. Please try again.',
+        error: mailResult.authFailed
+          ? 'Email server login rejected (535). Please check SMTP_USER and update SMTP_PASS with a valid 16-character Google App Password.'
+          : 'Could not send verification code to your Gmail right now. Please try again.',
       });
       return;
     }
@@ -2297,7 +2299,12 @@ export async function startServer() {
         res.status(503).json({ ok: false, error: 'Email service unconfigured.' });
         return;
       }
-      res.status(502).json({ ok: false, error: 'Could not send verification code right now. Please try again.' });
+      res.status(502).json({
+        ok: false,
+        error: mailResult.authFailed
+          ? 'Email server login rejected (535). Please check SMTP_USER and update SMTP_PASS with a valid 16-character Google App Password.'
+          : 'Could not send verification code right now. Please try again.',
+      });
       return;
     }
 

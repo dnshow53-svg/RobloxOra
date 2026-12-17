@@ -6,6 +6,7 @@ export function sendAccountCreatedWelcomeEmail(params: {
 }): Promise<{
   sent: boolean;
   skipped?: boolean;
+  authFailed?: boolean;
   messageId?: string;
   reason?: string;
 }>;
@@ -18,6 +19,7 @@ export function sendGmailOtpVerificationEmail(params: {
 }): Promise<{
   sent: boolean;
   skipped?: boolean;
+  authFailed?: boolean;
   messageId?: string;
   reason?: string;
 }>;

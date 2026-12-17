@@ -145,32 +145,47 @@ function buildOtpEmailContent({ name, code, logoSrc }) {
   return { subject, text, html };
 }
 
+function cleanEnvValue(value) {
+  const trimmed = String(value || '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 async function deliverDirectEmail({ to, subject, text, html }) {
   const cleanTo = String(to || '').trim().toLowerCase();
   if (!cleanTo || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanTo)) {
     return { sent: false, skipped: true, reason: 'Invalid recipient email' };
   }
 
-  const resendApiKey = String(process.env.RESEND_API_KEY || '').trim();
-  const smtpUser = String(process.env.SMTP_USER || '').trim();
-  const smtpPass = String(process.env.SMTP_PASS || '').trim();
-  const smtpHost = String(process.env.SMTP_HOST || '').trim();
-  const smtpPort = Number(process.env.SMTP_PORT) || 465;
+  const resendApiKey = cleanEnvValue(process.env.RESEND_API_KEY);
+  const smtpUser = cleanEnvValue(process.env.SMTP_USER);
+  const rawSmtpPass = cleanEnvValue(process.env.SMTP_PASS);
+  const smtpHost = cleanEnvValue(process.env.SMTP_HOST) || 'smtp.gmail.com';
+  const isGmailSmtp = /gmail\.com|googlemail\.com/i.test(smtpHost);
+  const smtpPass = isGmailSmtp ? rawSmtpPass.replace(/\s+/g, '') : rawSmtpPass;
+  const smtpPort = Number(cleanEnvValue(process.env.SMTP_PORT)) || 465;
+  const smtpSecureEnv = cleanEnvValue(process.env.SMTP_SECURE);
   const smtpSecure =
-    process.env.SMTP_SECURE !== undefined
-      ? String(process.env.SMTP_SECURE).toLowerCase() === 'true'
+    smtpSecureEnv !== ''
+      ? smtpSecureEnv.toLowerCase() === 'true'
       : smtpPort === 465;
-  const configuredFrom = String(process.env.SMTP_FROM || '').trim();
+  const configuredFrom = cleanEnvValue(process.env.SMTP_FROM);
+  let lastErrorReason = '';
 
   if (smtpUser && smtpPass) {
     const fromEmail = configuredFrom || smtpUser;
     const fromHeader = fromEmail.includes('<') ? fromEmail : `RobuxOra <${fromEmail}>`;
-    const replyTo = String(process.env.SMTP_REPLY_TO || smtpUser).trim();
+    const replyTo = cleanEnvValue(process.env.SMTP_REPLY_TO) || smtpUser;
     const senderDomain = (fromEmail.split('@')[1] || 'gmail.com').replace(/[>\s]/g, '');
     const msgId = `<${Date.now()}.${crypto.randomBytes(8).toString('hex')}@${senderDomain}>`;
     try {
       const transporter = nodemailer.createTransport({
-        host: smtpHost || 'smtp.gmail.com',
+        host: smtpHost,
         port: smtpPort,
         secure: smtpSecure,
         auth: {
@@ -197,16 +212,31 @@ async function deliverDirectEmail({ to, subject, text, html }) {
       return { sent: true, messageId: info?.messageId || msgId };
     } catch (err) {
       const message = err instanceof Error ? err.message : 'SMTP delivery failed';
-      console.error('Email SMTP error:', message);
-      return { sent: false, skipped: false, reason: message };
+      const isAuthRejected =
+        message.includes('535') ||
+        message.includes('5.7.8') ||
+        /invalid login|username and password not accepted/i.test(message);
+      lastErrorReason = isAuthRejected
+        ? 'Gmail SMTP authentication failed (535). Please set SMTP_PASS to a valid 16-character Google App Password for SMTP_USER.'
+        : message;
+      console.warn('Email SMTP delivery warning:', lastErrorReason);
+      if (!resendApiKey) {
+        return {
+          sent: false,
+          skipped: false,
+          reason: lastErrorReason,
+          authFailed: isAuthRejected,
+        };
+      }
     }
   }
 
-  if (resendApiKey && configuredFrom) {
+  if (resendApiKey && (configuredFrom || smtpUser)) {
+    const resendFrom = configuredFrom || 'RobuxOra <onboarding@resend.dev>';
     try {
-      const fromHeader = configuredFrom.includes('<')
-        ? configuredFrom
-        : `RobuxOra <${configuredFrom}>`;
+      const fromHeader = resendFrom.includes('<')
+        ? resendFrom
+        : `RobuxOra <${resendFrom}>`;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 6000);
       const res = await fetch('https://api.resend.com/emails', {
@@ -218,7 +248,7 @@ async function deliverDirectEmail({ to, subject, text, html }) {
         body: JSON.stringify({
           from: fromHeader,
           to: [cleanTo],
-          reply_to: String(process.env.SMTP_REPLY_TO || configuredFrom).trim(),
+          reply_to: cleanEnvValue(process.env.SMTP_REPLY_TO) || configuredFrom || smtpUser,
           subject,
           text,
           html,
@@ -228,22 +258,22 @@ async function deliverDirectEmail({ to, subject, text, html }) {
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
-        console.error('Email Resend error:', res.status, errText);
-        return { sent: false, skipped: false, reason: `Resend HTTP ${res.status}` };
+        console.warn('Email Resend warning:', res.status, errText);
+        return { sent: false, skipped: false, reason: lastErrorReason || `Resend HTTP ${res.status}` };
       }
       const data = await res.json().catch(() => ({}));
       return { sent: true, messageId: data?.id || '' };
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Resend delivery failed';
-      console.error('Email Resend exception:', message);
-      return { sent: false, skipped: false, reason: message };
+      console.warn('Email Resend exception:', message);
+      return { sent: false, skipped: false, reason: lastErrorReason || message };
     }
   }
 
   return {
     sent: false,
     skipped: true,
-    reason: 'SMTP_USER/SMTP_PASS or RESEND_API_KEY/SMTP_FROM not configured',
+    reason: lastErrorReason || 'SMTP_USER/SMTP_PASS or RESEND_API_KEY/SMTP_FROM not configured',
   };
 }
 
